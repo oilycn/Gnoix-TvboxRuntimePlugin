@@ -89,7 +89,7 @@ fi
 
 if [[ -f "$SUMS_PATH" ]]; then
   echo "🔐 校验 SHA-256..."
-  (cd "$TMP_DIR" && shasum -a 256 -c SHA256SUMS)
+  (cd "$TMP_DIR" && grep 'AppleRuntime-ios.tar.gz' SHA256SUMS | shasum -a 256 -c -)
 fi
 
 rm -rf "$OUT_DIR/iphoneos"
