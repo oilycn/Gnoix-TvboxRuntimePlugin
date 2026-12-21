@@ -173,7 +173,7 @@ xcrun --sdk iphoneos clang++ \
   "$OBJC_OBJ" \
   "$BUILD_DIR/TvboxRuntimePlugin-swift.o" \
   -F "$RESOLVED_PLUGINKIT_DIR" -framework GnoixPluginKit \
-  -lz -liconv -lc++ \
+  -lz -liconv \
   -framework Foundation -framework UIKit -framework SwiftUI -framework Security -framework CoreGraphics \
   -o "$FW_DIR/TvboxRuntimePlugin"
 
@@ -191,18 +191,35 @@ SYMBOLS_OUT="$(nm -gU "$FW_DIR/TvboxRuntimePlugin")"
 MISSING=0
 for sym in \
   _TVAppleRuntimeRequest \
+  _TVAppleRuntimeTrimIfStarted \
+  _TVAppleRuntimeIsStarted \
+  _TVAppleRuntimeHasFailed \
+  _TVAppleRuntimeHeapLimitMB \
+  _TVAppleRuntimeCopyLastError \
+  _TVAppleRuntimeCopyLogPath \
+  _JNI_CreateJavaVM \
   _JNI_OnLoad_java \
+  _JNI_OnLoad_net \
+  _JNI_OnLoad_nio \
+  _JNI_OnLoad_zip \
+  _JNI_OnLoad_jimage \
+  _JNI_OnLoad_verify \
+  _JNI_OnLoad_management \
+  _JNI_OnLoad_jnidispatch \
+  _JNI_OnLoad_unicorn \
+  _JNI_OnLoad_disassembler \
   _TVJNA_OnLoad \
   _TVUnicorn_OnLoad \
   _ks_open \
   _cs_open; do
   if ! grep -q " ${sym}$" <<< "$SYMBOLS_OUT"; then
-    echo "⚠️  未在导出符号表中检测到 ${sym}" >&2
+    echo "❌ 未在导出符号表中检测到 ${sym}" >&2
     MISSING=1
   fi
 done
 if [[ "$MISSING" -ne 0 ]]; then
-  echo "⚠️  部分符号名可能随上游版本变化，请检查 nm -gU 输出确认静态库符号未丢失" >&2
+  echo "❌ 关键导出符号缺失，终止打包以避免产出无法加载 JNI/JNA 的残缺插件" >&2
+  exit 1
 fi
 
 echo "🔍 动态库依赖："

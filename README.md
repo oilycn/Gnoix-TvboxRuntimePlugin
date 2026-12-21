@@ -20,7 +20,8 @@ Gnoix 的独立开源 **TVBox JAR 运行时** 插件。目标是在 iPhone / iPa
 - [x] 本机 HTTP 服务：`Sources/Server/TvboxLoopbackHTTPServer.swift`（POSIX BSD Socket，仅监听 `127.0.0.1`）
 - [x] 插件入口与运维页：`TvboxRuntimePluginEntry.swift` / `TvboxRuntimeSettingsView.swift`
 - [x] 独立拉取与打包脚本：`scripts/fetch_runtime.sh`、`scripts/build_plugin.sh`
-- [ ] 在真机 iOS 17+ 联合实测 `AppleRuntime-ios.tar.gz` 并发布首个 `.gnoixplugin`
+- [x] 正式链接生成 `TvboxRuntimePlugin.gnoixplugin` 并通过架构 / 依赖 / 22 个关键导出符号审计
+- [ ] 在真机 iOS 17+ 联合实测并发布首个 `.gnoixplugin` Release
 
 ## 使用流程
 
