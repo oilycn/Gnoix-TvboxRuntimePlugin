@@ -227,11 +227,19 @@ static void watchMemoryPressure(const char *resourcePath) {
     if (source != nil) return;
     NSString *resources = @(resourcePath);
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    // 仅在严重内存告警时触发 trim 并增加 60 秒节流，避免视频播放期间轻度 WARN 频繁拆毁热态运行时。
     source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-                                    DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                    DISPATCH_MEMORYPRESSURE_CRITICAL,
                                     queue);
     dispatch_source_set_event_handler(source, ^{
-        runtimeLog(@"收到系统内存压力告警，准备触发 JVM trim");
+        static CFAbsoluteTime lastMemoryTrimAt = 0;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (lastMemoryTrimAt > 0 && now - lastMemoryTrimAt < 60.0) {
+            runtimeLog(@"收到严重内存告警，距上次 trim 不足 60 秒，本次跳过");
+            return;
+        }
+        lastMemoryTrimAt = now;
+        runtimeLog(@"收到系统严重内存告警，准备触发 JVM trim");
         TVAppleRuntimeTrimIfStarted(resources.UTF8String);
     });
     dispatch_resume(source);

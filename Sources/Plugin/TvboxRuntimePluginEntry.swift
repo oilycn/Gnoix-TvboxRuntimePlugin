@@ -37,7 +37,7 @@ private final class TvboxRuntimeModule: GnoixModule {
     }
 
     func moduleDidDeactivate() {
-        TvboxEmbeddedHost.shared.trimIfStarted()
+        // 离开设置或模块页不应销毁正在观影的运行时实例。
     }
 }
 

@@ -136,7 +136,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.0.4"
+        return "1.0.6"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
@@ -180,6 +180,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     private var isWarming = false
     private var isPrewarming = false
     private var convertedAheadJars: Set<String> = []
+    private var runtimeGenerations: [String: Int] = [:]
     private var activePhase: String = "idle"
     private var activeSourceKey: String = ""
     private var activeSiteDirPath: String = ""
@@ -348,11 +349,12 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         }
     }
 
-    /// 返回实时准备与运行进度（优先读取 host.jar 写入的 preparation-progress.json）。
+    /// 返回实时准备与运行进度（仅读取当前活跃源本次请求写入的 preparation-progress.json）。
     public func progressPayload() -> [String: Any] {
         guard isAvailable else {
             return [
                 "active": false,
+                "jvmStarted": false,
                 "stage": "unavailable",
                 "message": "本机运行时缺少核心资源",
                 "source": "",
@@ -365,8 +367,9 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         guard !jvmFailed else {
             return [
                 "active": false,
+                "jvmStarted": false,
                 "stage": "failed",
-                "message": "本机 JVM 启动失败，请重启 App",
+                "message": "本机引擎启动失败，请重启 App",
                 "source": "",
                 "elapsed": 0,
                 "converted": 0,
@@ -383,57 +386,70 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         let activeCount = queueStats.active
         stateLock.unlock()
 
-        warmLock.lock()
-        let prewarming = isPrewarming
-        warmLock.unlock()
-
         let started = jvmStarted
         let elapsed = startedAt > 0 ? max(0, ((Date().timeIntervalSince1970 - startedAt) * 10).rounded() / 10) : 0
 
-        if phase == "downloading_jar" {
-            return [
-                "active": true,
-                "stage": "downloading_jar",
-                "message": "正在下载源插件包…",
-                "source": sourceKey,
-                "elapsed": elapsed,
-                "converted": 0,
-                "reused": 0,
-                "host": ""
-            ]
-        }
+        if activeCount > 0 || phase != "idle" {
+            if phase == "downloading_jar" {
+                return [
+                    "active": true,
+                    "jvmStarted": started,
+                    "stage": "downloading_jar",
+                    "message": "正在下载源插件包…",
+                    "source": sourceKey,
+                    "elapsed": elapsed,
+                    "converted": 0,
+                    "reused": 0,
+                    "host": ""
+                ]
+            }
 
-        if !started && (phase != "idle" || prewarming) {
-            return [
-                "active": true,
-                "stage": "starting_jvm",
-                "message": "正在启动本机 Java 引擎（首次约 10~15 秒）…",
-                "source": sourceKey,
-                "elapsed": elapsed,
-                "converted": 0,
-                "reused": 0,
-                "host": ""
-            ]
-        }
+            if phase == "recovering" {
+                return [
+                    "active": true,
+                    "jvmStarted": started,
+                    "stage": "recovering",
+                    "message": "正在恢复本机运行时…",
+                    "source": sourceKey,
+                    "elapsed": elapsed,
+                    "converted": 0,
+                    "reused": 0,
+                    "host": ""
+                ]
+            }
 
-        if phase == "running" || activeCount > 0 {
-            let prep = readPreparationProgress(preferredSitePath: sitePath)
+            if !started {
+                return [
+                    "active": true,
+                    "jvmStarted": false,
+                    "stage": "starting_jvm",
+                    "message": "正在启动本机引擎…",
+                    "source": sourceKey,
+                    "elapsed": elapsed,
+                    "converted": 0,
+                    "reused": 0,
+                    "host": ""
+                ]
+            }
+
+            let prep = readPreparationProgress(preferredSitePath: sitePath, since: startedAt)
             let stage = prep.stage
             let message: String
             switch stage {
             case "preparing":
-                message = "正在初始化源壳与类索引…"
+                message = "正在初始化爬虫源…"
             case "converting":
-                message = prep.converted > 0 ? "正在首次转译类文件（已转译 \(prep.converted) 个）…" : "正在首次转译类文件…"
+                message = prep.converted > 0 ? "正在首次转译类文件（\(prep.converted)）…" : "正在首次转译类文件…"
             case "reusing":
-                message = prep.reused > 0 ? "正在加载缓存类文件（已复用 \(prep.reused) 个）…" : "正在加载缓存类文件…"
+                message = "正在加载本地缓存…"
             case "loading":
-                message = !prep.host.isEmpty ? "正在请求 \(prep.host)…" : "正在请求站点数据…"
+                message = !prep.host.isEmpty ? "正在连接 \(prep.host)…" : "正在获取站点数据…"
             default:
-                message = "正在执行本机源请求…"
+                message = "正在获取数据…"
             }
             return [
                 "active": true,
+                "jvmStarted": true,
                 "stage": stage.isEmpty ? "running" : stage,
                 "message": message,
                 "source": sourceKey,
@@ -446,8 +462,9 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
         return [
             "active": false,
+            "jvmStarted": started,
             "stage": "idle",
-            "message": started ? "本机运行时就绪" : "等待首次调用",
+            "message": "",
             "source": "",
             "elapsed": 0,
             "converted": 0,
@@ -456,36 +473,20 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         ]
     }
 
-    private func readPreparationProgress(preferredSitePath: String) -> (stage: String, converted: Int, reused: Int, host: String) {
+    private func readPreparationProgress(preferredSitePath: String, since: TimeInterval) -> (stage: String, converted: Int, reused: Int, host: String) {
+        guard !preferredSitePath.isEmpty else {
+            return ("", 0, 0, "")
+        }
         let fm = FileManager.default
-        let candidate: URL? = {
-            if !preferredSitePath.isEmpty {
-                let direct = URL(fileURLWithPath: preferredSitePath).appendingPathComponent("preparation-progress.json")
-                if fm.fileExists(atPath: direct.path) { return direct }
-            }
-            guard let items = try? fm.contentsOfDirectory(
-                at: sitesDir,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-            ) else { return nil }
-            let now = Date()
-            var bestURL: URL?
-            var bestDate: Date = .distantPast
-            for dir in items {
-                let file = dir.appendingPathComponent("preparation-progress.json")
-                guard let attrs = try? fm.attributesOfItem(atPath: file.path),
-                      let mtime = attrs[.modificationDate] as? Date,
-                      now.timeIntervalSince(mtime) < 120 else { continue }
-                if mtime > bestDate {
-                    bestDate = mtime
-                    bestURL = file
-                }
-            }
-            return bestURL
-        }()
-
-        guard let fileURL = candidate,
-              let data = try? Data(contentsOf: fileURL),
+        let fileURL = URL(fileURLWithPath: preferredSitePath).appendingPathComponent("preparation-progress.json")
+        guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            return ("", 0, 0, "")
+        }
+        if since > 0 && mtime.timeIntervalSince1970 < since - 0.5 {
+            return ("", 0, 0, "")
+        }
+        guard let data = try? Data(contentsOf: fileURL),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return ("", 0, 0, "")
         }
@@ -595,6 +596,25 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         resourcePath.withCString { nativeRuntimeTrimIfStarted($0) }
     }
 
+    /// 在独立 8MB 栈线程上同步执行 JVM trim，释放已损坏的旧 SharedPluginRuntime。
+    /// 注意：调用方不得持有 stateLock 或 cacheLock。
+    private func trimSync() {
+        guard isAvailable, jvmStarted, !jvmFailed else { return }
+        let resources = resourcePath
+        let trimJSON = "{\"command\":\"trim\"}"
+        let _ = TvboxLargeStackRunner.run(name: "tvbox-recover-trim") {
+            resources.withCString { resPtr in
+                trimJSON.withCString { cmdPtr in
+                    if let outPtr = nativeRuntimeRequest(resPtr, cmdPtr) {
+                        defer { free(outPtr) }
+                        return String(cString: outPtr)
+                    }
+                    return ""
+                }
+            }
+        }
+    }
+
     public func resetMetrics() {
         stateLock.lock()
         metrics.removeAll()
@@ -610,6 +630,20 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         cacheLock.lock()
         responseCache.removeAll()
         cacheLock.unlock()
+
+        stateLock.lock()
+        loadedAPIs.removeAll()
+        apiLatencyEMA.removeAll()
+        for (jarHash, gen) in runtimeGenerations {
+            runtimeGenerations[jarHash] = gen + 1
+        }
+        stateLock.unlock()
+
+        warmLock.lock()
+        convertedAheadJars.removeAll()
+        warmLock.unlock()
+
+        trimIfStarted()
 
         jarLock.lock()
         for dir in [jarsDir, runtimesDir, sitesDir] {
@@ -708,8 +742,16 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         concurrencySemaphore.signal()
 
         let ttl = Self.responseTTL(query: query)
+        let shouldNegativeCacheBroken: Bool = {
+            guard status == 502,
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let errMsg = obj["error"] as? String else {
+                return false
+            }
+            return Self.isBrokenRuntimeError(errMsg)
+        }()
         cacheLock.lock()
-        if status == 200 || status == 502 {
+        if status == 200 || (status == 502 && !shouldNegativeCacheBroken) {
             let effectiveTTL = status == 200 ? ttl : min(ttl, 5)
             responseCache[cacheKey] = CachedEntry(
                 expiresAt: Date().timeIntervalSince1970 + effectiveTTL,
@@ -1081,8 +1123,10 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         let timeout = effectiveTimeout(for: query, api: api)
         log("➡️ 请求开始 [\(action)] key=\(sourceLabel) api=\(api) timeout=\(Int(timeout))s")
 
+        let rawSpider = (query["spider"] ?? query["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let needsDownload = existingCachedJarURL(raw: rawSpider) == nil
         stateLock.lock()
-        activePhase = "downloading_jar"
+        activePhase = needsDownload ? "downloading_jar" : (jvmStarted ? "running" : "starting_jvm")
         activeSourceKey = sourceLabel
         activeStartedAt = started
         stateLock.unlock()
@@ -1098,7 +1142,6 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             stateLock.unlock()
         }
 
-        let rawSpider = (query["spider"] ?? query["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let jarPath: URL
         do {
             jarPath = try resolveJar(raw: rawSpider)
@@ -1111,45 +1154,96 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
         recordSource(query: query)
 
-        let requestID = UUID().uuidString
-        let payload = buildInputPayload(query: query, api: api, jarPath: jarPath, requestID: requestID, deadline: Int(timeout))
-        let siteDirPath = (payload["cache"] as? String) ?? ""
-        stateLock.lock()
-        activePhase = jvmStarted ? "running" : "starting_jvm"
-        activeSourceKey = sourceLabel
-        activeSiteDirPath = siteDirPath
-        activeStartedAt = started
-        stateLock.unlock()
+        let jarHash = Self.sha256Hex(jarPath.lastPathComponent)
+        let tKey = Self.timeoutKey(api: api, query: query)
+        var lastEnvelope: [String: Any]?
 
-        guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
-              let payloadJSON = String(data: payloadData, encoding: .utf8) else {
-            return (500, Self.jsonData(["error": "构造运行时请求 JSON 失败"]))
-        }
+        for attempt in 0...1 {
+            stateLock.lock()
+            let generation = runtimeGenerations[jarHash] ?? 0
+            stateLock.unlock()
 
-        guard let rawResponse = invokeNative(json: payloadJSON, requestID: requestID, timeout: timeout) else {
-            let msg = "插件请求超时（\(Int(timeout))s）"
-            log("⏱ 请求超时 [\(action)] key=\(sourceLabel) api=\(api) id=\(requestID.prefix(8))")
-            recordMetric(query: query, success: false, elapsed: Date().timeIntervalSince1970 - started, error: msg)
-            return (504, Self.jsonData(["error": msg]))
+            let requestID = UUID().uuidString
+            let payload = buildInputPayload(
+                query: query,
+                api: api,
+                jarPath: jarPath,
+                requestID: requestID,
+                deadline: Int(timeout),
+                runtimeGeneration: generation
+            )
+            let siteDirPath = (payload["cache"] as? String) ?? ""
+            if !siteDirPath.isEmpty {
+                let staleProgress = URL(fileURLWithPath: siteDirPath).appendingPathComponent("preparation-progress.json")
+                try? FileManager.default.removeItem(at: staleProgress)
+            }
+            stateLock.lock()
+            activePhase = jvmStarted ? "running" : "starting_jvm"
+            activeSourceKey = sourceLabel
+            activeSiteDirPath = siteDirPath
+            activeStartedAt = started
+            stateLock.unlock()
+
+            guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
+                  let payloadJSON = String(data: payloadData, encoding: .utf8) else {
+                return (500, Self.jsonData(["error": "构造运行时请求 JSON 失败"]))
+            }
+
+            guard let rawResponse = invokeNative(json: payloadJSON, requestID: requestID, timeout: timeout) else {
+                let msg = "插件请求超时（\(Int(timeout))s）"
+                log("⏱ 请求超时 [\(action)] key=\(sourceLabel) api=\(api) id=\(requestID.prefix(8))")
+                recordMetric(query: query, success: false, elapsed: Date().timeIntervalSince1970 - started, error: msg)
+                return (504, Self.jsonData(["error": msg]))
+            }
+
+            let elapsed = Date().timeIntervalSince1970 - started
+            guard let envData = rawResponse.data(using: .utf8),
+                  let envelope = try? JSONSerialization.jsonObject(with: envData) as? [String: Any] else {
+                let msg = "JVM 返回非 JSON：\(String(rawResponse.prefix(200)))"
+                log("❌ JVM 响应异常 [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed)))：\(msg)")
+                recordMetric(query: query, success: false, elapsed: elapsed, error: msg)
+                return (502, Self.jsonData(["error": msg]))
+            }
+
+            if let errorObj = envelope["error"] {
+                let msg = "\(errorObj)"
+                if attempt == 0 && Self.isBrokenRuntimeError(msg) {
+                    log("♻️ 检测到运行时壳状态异常 [\(action)] key=\(sourceLabel) gen=\(generation)：\(String(msg.prefix(200)))，正在重置运行时并自动重试")
+                    stateLock.lock()
+                    activePhase = "recovering"
+                    stateLock.unlock()
+
+                    trimSync()
+
+                    stateLock.lock()
+                    let currentGen = runtimeGenerations[jarHash] ?? 0
+                    if currentGen == generation {
+                        runtimeGenerations[jarHash] = generation + 1
+                    }
+                    loadedAPIs.remove(tKey)
+                    stateLock.unlock()
+
+                    cacheLock.lock()
+                    responseCache = responseCache.filter { $0.value.status == 200 }
+                    cacheLock.unlock()
+                    continue
+                }
+                log("❌ 插件返回错误 [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed)))：\(String(msg.prefix(300)))")
+                recordMetric(query: query, success: false, elapsed: elapsed, error: msg.isEmpty ? "插件请求失败" : msg)
+                return (502, Self.jsonData(["error": msg.isEmpty ? "插件请求失败" : msg]))
+            }
+
+            lastEnvelope = envelope
+            break
         }
 
         let elapsed = Date().timeIntervalSince1970 - started
-        guard let envData = rawResponse.data(using: .utf8),
-              let envelope = try? JSONSerialization.jsonObject(with: envData) as? [String: Any] else {
-            let msg = "JVM 返回非 JSON：\(String(rawResponse.prefix(200)))"
-            log("❌ JVM 响应异常 [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed)))：\(msg)")
+        guard let envelope = lastEnvelope else {
+            let msg = "插件请求失败"
             recordMetric(query: query, success: false, elapsed: elapsed, error: msg)
             return (502, Self.jsonData(["error": msg]))
         }
 
-        if let errorObj = envelope["error"] {
-            let msg = "\(errorObj)"
-            log("❌ 插件返回错误 [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed)))：\(String(msg.prefix(300)))")
-            recordMetric(query: query, success: false, elapsed: elapsed, error: msg.isEmpty ? "插件请求失败" : msg)
-            return (502, Self.jsonData(["error": msg.isEmpty ? "插件请求失败" : msg]))
-        }
-
-        let tKey = Self.timeoutKey(api: api, query: query)
         stateLock.lock()
         loadedAPIs.insert(tKey)
         if let wd = query["wd"], !wd.isEmpty {
@@ -1243,11 +1337,37 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return 150
     }
 
-    private func buildInputPayload(query: [String: String], api: String, jarPath: URL, requestID: String, deadline: Int) -> [String: Any] {
+    private static func isBrokenRuntimeError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        if lower.contains("spider.init(") && lower.contains("is null") {
+            return true
+        }
+        if lower.contains("nullpointerexception")
+            && (lower.contains("com.github.catvod.crawler.spider") || lower.contains("spider.")) {
+            return true
+        }
+        if lower.contains("noclassdeffounderror") || lower.contains("exceptionininitializererror") {
+            return true
+        }
+        if lower.contains("classnotfoundexception")
+            && (lower.contains("com.github.catvod.spider") || lower.contains("dexclassloader")) {
+            return true
+        }
+        if lower.contains("illegalstateexception")
+            && (lower.contains("closed") || lower.contains("classloader")) {
+            return true
+        }
+        return false
+    }
+
+    private func buildInputPayload(query: [String: String], api: String, jarPath: URL, requestID: String, deadline: Int, runtimeGeneration: Int = 0) -> [String: Any] {
         let key = (query["key"] ?? query["siteKey"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let ext = query["ext"] ?? ""
         // 使用 JAR 文件名而非绝对路径做哈希，避免 iOS 覆盖安装导致容器 UUID 变更时转译缓存失效。
         let jarHash = Self.sha256Hex(jarPath.lastPathComponent)
+        // 恢复时递增 runtime 代际键以强制 InProcessHost 重建全新 ClassLoader/SharedPluginRuntime，
+        // 同时保持 runtimeCache 仍指向 runtimes/<jarHash>，继续复用已转译的 converted/ 缓存。
+        let runtimeKey = runtimeGeneration == 0 ? jarHash : "\(jarHash)-g\(runtimeGeneration)"
         let sessionKey = "\(key)|\(api)|\(String(ext.prefix(200)))"
         let sessionID = String(Self.sha256Hex(sessionKey).prefix(32))
 
@@ -1280,7 +1400,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         }
 
         return [
-            "runtime": jarHash,
+            "runtime": runtimeKey,
             "runtimeCache": runtimeDir.path,
             "jar": jarPath.path,
             "session": sessionID,
