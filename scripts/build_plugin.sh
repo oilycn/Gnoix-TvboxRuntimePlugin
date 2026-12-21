@@ -251,6 +251,8 @@ for sym in \
   _TVAppleRuntimeHeapLimitMB \
   _TVAppleRuntimeCopyLastError \
   _TVAppleRuntimeCopyLogPath \
+  _TVAppleRuntimeCopyJavaLogPath \
+  _TVAppleRuntimeAppendLog \
   _JNI_CreateJavaVM \
   _JNI_OnLoad_java \
   _JNI_OnLoad_net \

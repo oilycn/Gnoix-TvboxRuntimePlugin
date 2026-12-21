@@ -79,6 +79,14 @@ static NSString *runtimeLogFilePath(void) {
     return [cache stringByAppendingPathComponent:@"tvbox-runtime.log"];
 }
 
+static NSString *javaLogFilePath(void) {
+    NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (!cache || cache.length == 0) {
+        cache = NSTemporaryDirectory();
+    }
+    return [cache stringByAppendingPathComponent:@"tvbox-java.log"];
+}
+
 static void runtimeLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void runtimeLog(NSString *format, ...) {
     va_list args;
@@ -296,6 +304,64 @@ static char *performRequest(JNIEnv *env, const char *requestJSON) {
     (*env)->DeleteLocalRef(env, output);
     return result;
 }
+
+// 将 Java 内部 System.out / System.err 重定向到独立日志文件（不触碰全局 POSIX fd 2 / 宿主 stderr）。
+static void redirectJavaStreamsToFile(JNIEnv *env) {
+    NSString *logPath = javaLogFilePath();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:NULL];
+    if ([attrs fileSize] > 2 * 1024 * 1024) {
+        NSString *previous = [[logPath stringByDeletingLastPathComponent]
+                              stringByAppendingPathComponent:@"tvbox-java.previous.log"];
+        [fm removeItemAtPath:previous error:NULL];
+        [fm moveItemAtPath:logPath toPath:previous error:NULL];
+    }
+
+    jclass fosClass = (*env)->FindClass(env, "java/io/FileOutputStream");
+    jclass psClass = (*env)->FindClass(env, "java/io/PrintStream");
+    jclass sysClass = (*env)->FindClass(env, "java/lang/System");
+    if (!fosClass || !psClass || !sysClass) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        runtimeLog(@"重定向 Java 输出失败：找不到基础 IO/System 类");
+        return;
+    }
+
+    jmethodID fosInit = (*env)->GetMethodID(env, fosClass, "<init>", "(Ljava/lang/String;Z)V");
+    jmethodID psInit = (*env)->GetMethodID(env, psClass, "<init>", "(Ljava/io/OutputStream;ZLjava/lang/String;)V");
+    jmethodID setOut = (*env)->GetStaticMethodID(env, sysClass, "setOut", "(Ljava/io/PrintStream;)V");
+    jmethodID setErr = (*env)->GetStaticMethodID(env, sysClass, "setErr", "(Ljava/io/PrintStream;)V");
+    jstring jPath = (*env)->NewStringUTF(env, logPath.UTF8String);
+    jstring jCharset = (*env)->NewStringUTF(env, "UTF-8");
+
+    if (fosInit && psInit && setOut && setErr && jPath && jCharset) {
+        jobject fos = (*env)->NewObject(env, fosClass, fosInit, jPath, JNI_TRUE);
+        if (fos && !(*env)->ExceptionCheck(env)) {
+            jobject ps = (*env)->NewObject(env, psClass, psInit, fos, JNI_TRUE, jCharset);
+            if (ps && !(*env)->ExceptionCheck(env)) {
+                (*env)->CallStaticVoidMethod(env, sysClass, setOut, ps);
+                (*env)->CallStaticVoidMethod(env, sysClass, setErr, ps);
+                if ((*env)->ExceptionCheck(env)) {
+                    (*env)->ExceptionClear(env);
+                    runtimeLog(@"重定向 Java System.out/System.err 调用异常，已忽略");
+                } else {
+                    runtimeLog(@"已将 Java System.out/System.err 重定向至 %@", logPath);
+                }
+                (*env)->DeleteLocalRef(env, ps);
+            }
+            (*env)->DeleteLocalRef(env, fos);
+        }
+    }
+
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        runtimeLog(@"重定向 Java 输出过程中出现 JNI 异常，已忽略");
+    }
+    if (jPath) (*env)->DeleteLocalRef(env, jPath);
+    if (jCharset) (*env)->DeleteLocalRef(env, jCharset);
+    (*env)->DeleteLocalRef(env, fosClass);
+    (*env)->DeleteLocalRef(env, psClass);
+    (*env)->DeleteLocalRef(env, sysClass);
+}
 #endif
 
 bool TVAppleRuntimeIsStarted(void) {
@@ -331,6 +397,24 @@ char *TVAppleRuntimeCopyLogPath(void) {
     @autoreleasepool {
         const char *utf8 = runtimeLogFilePath().UTF8String ?: "";
         return strdup(utf8);
+    }
+}
+
+char *TVAppleRuntimeCopyJavaLogPath(void) {
+    @autoreleasepool {
+        const char *utf8 = javaLogFilePath().UTF8String ?: "";
+        return strdup(utf8);
+    }
+}
+
+void TVAppleRuntimeAppendLog(const char *message) {
+    if (!message || message[0] == '\0') return;
+    @autoreleasepool {
+        NSString *text = [NSString stringWithUTF8String:message];
+        if (!text) text = [NSString stringWithCString:message encoding:NSISOLatin1StringEncoding];
+        if (text.length > 0) {
+            runtimeLog(@"%@", text);
+        }
     }
 }
 
@@ -490,6 +574,7 @@ char *TVAppleRuntimeRequest(const char *resourcePath, const char *requestJSON) {
             leaveFaultsToTheSystem(beforeVM);
             signal(SIGPIPE, SIG_IGN);
             signal(SIGXFSZ, SIG_IGN);
+            redirectJavaStreamsToFile(env);
 
             jclass local = (*env)->FindClass(env, "tvbox/runtime/AppleBootstrap");
             if (local) {

@@ -34,8 +34,14 @@ unsigned long long TVAppleRuntimeHeapLimitMB(void);
 /// 最近一次启动或请求错误信息（若无则返回空字符串；调用方须 free）。
 char *TVAppleRuntimeCopyLastError(void);
 
-/// 返回当前 JVM 运行日志文件路径（Caches/tvbox-runtime.log；调用方须 free）。
+/// 返回当前原生运行时日志文件路径（Caches/tvbox-runtime.log；调用方须 free）。
 char *TVAppleRuntimeCopyLogPath(void);
+
+/// 返回当前 Java 输出日志文件路径（Caches/tvbox-java.log；调用方须 free）。
+char *TVAppleRuntimeCopyJavaLogPath(void);
+
+/// 线程安全地向 Caches/tvbox-runtime.log 追加一行带时间戳的日志。
+void TVAppleRuntimeAppendLog(const char *message);
 
 #ifdef __cplusplus
 }

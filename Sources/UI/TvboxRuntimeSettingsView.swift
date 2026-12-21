@@ -10,10 +10,28 @@ import SwiftUI
 import UIKit
 
 public struct TvboxRuntimeSettingsView: View {
+    private enum LogTab: Int, CaseIterable, Identifiable {
+        case runtime = 0
+        case java = 1
+        case combined = 2
+
+        var id: Int { rawValue }
+        var title: String {
+            switch self {
+            case .runtime: return "运行日志"
+            case .java: return "Java 输出"
+            case .combined: return "全部汇总"
+            }
+        }
+    }
+
     @State private var snapshot: TvboxRuntimeSnapshot = TvboxEmbeddedHost.shared.snapshot()
     @State private var statusBanner: String?
     @State private var showLogSheet = false
-    @State private var logText = ""
+    @State private var selectedLogTab: LogTab = .combined
+    @State private var runtimeLogText = ""
+    @State private var javaLogText = ""
+    @State private var exportedLogURL: URL?
     @State private var showClearConfirm = false
 
     public init() {}
@@ -28,12 +46,19 @@ public struct TvboxRuntimeSettingsView: View {
         .navigationTitle("TVBox 本地运行时")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if let url = exportedLogURL {
+                    ShareLink(item: url) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("分享诊断日志")
+                }
                 Button {
                     refresh()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
+                .accessibilityLabel("刷新")
             }
         }
         .onAppear {
@@ -41,22 +66,44 @@ public struct TvboxRuntimeSettingsView: View {
         }
         .sheet(isPresented: $showLogSheet) {
             NavigationStack {
-                ScrollView {
-                    Text(logText)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
-                        .textSelection(.enabled)
+                VStack(spacing: 0) {
+                    Picker("日志类型", selection: $selectedLogTab) {
+                        ForEach(LogTab.allCases) { tab in
+                            Text(tab.title).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+
+                    ScrollView {
+                        Text(displayedLogText)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .textSelection(.enabled)
+                    }
                 }
                 .navigationTitle("运行时日志")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
+                    ToolbarItemGroup(placement: .topBarLeading) {
                         Button("复制") {
-                            UIPasteboard.general.string = logText
+                            UIPasteboard.general.string = displayedLogText
+                        }
+                        if let url = exportedLogURL {
+                            ShareLink(item: url) {
+                                Label("分享", systemImage: "square.and.arrow.up")
+                            }
                         }
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            reloadLogs()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .accessibilityLabel("刷新日志")
                         Button("关闭") {
                             showLogSheet = false
                         }
@@ -77,6 +124,17 @@ public struct TvboxRuntimeSettingsView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("清理后下次访问对应源需要重新下载并转换类文件，耗时可能增加。")
+        }
+    }
+
+    private var displayedLogText: String {
+        switch selectedLogTab {
+        case .runtime:
+            return runtimeLogText
+        case .java:
+            return javaLogText
+        case .combined:
+            return "=== 原生与请求日志 ===\n\(runtimeLogText)\n\n=== Java 输出日志 ===\n\(javaLogText)"
         }
     }
 
@@ -202,10 +260,10 @@ public struct TvboxRuntimeSettingsView: View {
             }
 
             Button {
-                logText = TvboxEmbeddedHost.shared.readRecentLog()
+                reloadLogs()
                 showLogSheet = true
             } label: {
-                Label("查看最近日志", systemImage: "doc.text.magnifyingglass")
+                Label("查看与分享日志", systemImage: "doc.text.magnifyingglass")
             }
 
             Button(role: .destructive) {
@@ -256,7 +314,14 @@ public struct TvboxRuntimeSettingsView: View {
         }
     }
 
+    private func reloadLogs() {
+        runtimeLogText = TvboxEmbeddedHost.shared.readRecentLog()
+        javaLogText = TvboxEmbeddedHost.shared.readRecentJavaLog()
+        exportedLogURL = TvboxEmbeddedHost.shared.exportDiagnosticLogURL()
+    }
+
     private func refresh() {
         snapshot = TvboxEmbeddedHost.shared.snapshot()
+        exportedLogURL = TvboxEmbeddedHost.shared.exportDiagnosticLogURL()
     }
 }

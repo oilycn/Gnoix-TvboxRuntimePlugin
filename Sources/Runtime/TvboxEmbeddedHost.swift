@@ -32,6 +32,12 @@ private func nativeRuntimeCopyLastError() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("TVAppleRuntimeCopyLogPath")
 private func nativeRuntimeCopyLogPath() -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("TVAppleRuntimeCopyJavaLogPath")
+private func nativeRuntimeCopyJavaLogPath() -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("TVAppleRuntimeAppendLog")
+private func nativeRuntimeAppendLog(_ message: UnsafePointer<CChar>)
+
 // MARK: - 统计与快照模型
 
 public struct TvboxQueueStats: Sendable {
@@ -241,13 +247,75 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return String(cString: ptr)
     }
 
-    public func readRecentLog(maxBytes: Int = 32 * 1024) -> String {
-        let path = logPath
+    public var javaLogPath: String {
+        guard let ptr = nativeRuntimeCopyJavaLogPath() else { return "" }
+        defer { free(ptr) }
+        return String(cString: ptr)
+    }
+
+    private func log(_ message: String) {
+        message.withCString { nativeRuntimeAppendLog($0) }
+    }
+
+    public func readRecentLog(maxBytes: Int = 64 * 1024) -> String {
+        Self.readTail(path: logPath, maxBytes: maxBytes, emptyText: "暂无原生运行时日志。")
+    }
+
+    public func readRecentJavaLog(maxBytes: Int = 64 * 1024) -> String {
+        Self.readTail(path: javaLogPath, maxBytes: maxBytes, emptyText: "暂无 Java 输出日志（JVM 尚未启动或未产生输出）。")
+    }
+
+    private static func readTail(path: String, maxBytes: Int, emptyText: String) -> String {
         guard !path.isEmpty, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
-            return "暂无运行时日志。"
+            return emptyText
         }
+        guard !data.isEmpty else { return emptyText }
         let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
         return String(decoding: slice, as: UTF8.self)
+    }
+
+    /// 导出包含概览、按源统计、原生/请求日志与 Java 输出日志的临时 `.txt` 文件，供系统分享。
+    public func exportDiagnosticLogURL() -> URL? {
+        let snap = snapshot()
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TvboxRuntime_Logs_\(timestamp).txt")
+
+        var lines: [String] = []
+        lines.append("=== TVBox 本地运行时诊断报告 ===")
+        lines.append("导出时间：\(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("插件版本：\(Self.serviceVersion) | runtime-version：\(snap.runtimeVersion)")
+        lines.append("本机可用：\(snap.isAvailable) | JVM 已启动：\(snap.jvmStarted) | JVM 失败：\(snap.jvmFailed)")
+        lines.append("堆内存上限：\(snap.heapLimitMB) MB | 并发上限：\(snap.maxConcurrency)")
+        lines.append("请求统计：活跃=\(snap.queue.active) 等待=\(snap.queue.waiting) 成功=\(snap.queue.completed) 失败=\(snap.queue.failed)")
+        lines.append("缓存占用：\(ByteCountFormatter.string(fromByteCount: snap.cacheBytes, countStyle: .file))")
+        if !snap.lastError.isEmpty {
+            lines.append("最近错误：\(snap.lastError)")
+        }
+        lines.append("")
+        lines.append("=== 按源统计（\(snap.metrics.count)）===")
+        if snap.metrics.isEmpty {
+            lines.append("（暂无）")
+        } else {
+            for item in snap.metrics {
+                lines.append("- \(item.key): 成功=\(item.success) 失败=\(item.failure) 均耗时=\(String(format: "%.2fs", item.avgLatency)) 最近耗时=\(String(format: "%.2fs", item.lastLatency)) 错误=\(item.lastError)")
+            }
+        }
+        lines.append("")
+        lines.append("=== 原生与请求日志（\(logPath)）===")
+        lines.append(readRecentLog(maxBytes: 256 * 1024))
+        lines.append("")
+        lines.append("=== Java 输出日志（\(javaLogPath)）===")
+        lines.append(readRecentJavaLog(maxBytes: 256 * 1024))
+
+        let content = lines.joined(separator: "\n")
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            log("导出诊断日志失败：\(error.localizedDescription)")
+            return nil
+        }
     }
 
     public func healthPayload() -> (status: Int, body: [String: Any]) {
@@ -593,6 +661,17 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         guard api.hasPrefix("csp_") else {
             return (400, Self.jsonData(["error": "不支持的 api：\(api)"]))
         }
+        let sourceLabel = (query["key"]?.isEmpty == false ? query["key"]! : api)
+        let action: String = {
+            if let play = query["play"], !play.isEmpty { return "play" }
+            if let ids = query["ids"], !ids.isEmpty { return "detail" }
+            if let wd = query["wd"], !wd.isEmpty { return "search(\(wd.prefix(24)))" }
+            if let t = query["t"], !t.isEmpty { return "category(\(t))" }
+            return "home"
+        }()
+
+        let timeout = effectiveTimeout(for: query, api: api)
+        log("➡️ 请求开始 [\(action)] key=\(sourceLabel) api=\(api) timeout=\(Int(timeout))s")
 
         let rawSpider = (query["spider"] ?? query["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let jarPath: URL
@@ -600,13 +679,13 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             jarPath = try resolveJar(raw: rawSpider)
         } catch {
             let msg = error.localizedDescription
+            log("❌ JAR 解析失败 [\(action)] key=\(sourceLabel)：\(msg)")
             recordMetric(query: query, success: false, elapsed: Date().timeIntervalSince1970 - started, error: msg)
             return (502, Self.jsonData(["error": msg]))
         }
 
         recordSource(query: query)
 
-        let timeout = effectiveTimeout(for: query, api: api)
         let requestID = UUID().uuidString
         let payload = buildInputPayload(query: query, api: api, jarPath: jarPath, requestID: requestID, deadline: Int(timeout))
         guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
@@ -616,6 +695,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
         guard let rawResponse = invokeNative(json: payloadJSON, requestID: requestID, timeout: timeout) else {
             let msg = "插件请求超时（\(Int(timeout))s）"
+            log("⏱ 请求超时 [\(action)] key=\(sourceLabel) api=\(api) id=\(requestID.prefix(8))")
             recordMetric(query: query, success: false, elapsed: Date().timeIntervalSince1970 - started, error: msg)
             return (504, Self.jsonData(["error": msg]))
         }
@@ -624,12 +704,14 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         guard let envData = rawResponse.data(using: .utf8),
               let envelope = try? JSONSerialization.jsonObject(with: envData) as? [String: Any] else {
             let msg = "JVM 返回非 JSON：\(String(rawResponse.prefix(200)))"
+            log("❌ JVM 响应异常 [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed)))：\(msg)")
             recordMetric(query: query, success: false, elapsed: elapsed, error: msg)
             return (502, Self.jsonData(["error": msg]))
         }
 
         if let errorObj = envelope["error"] {
             let msg = "\(errorObj)"
+            log("❌ 插件返回错误 [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed)))：\(String(msg.prefix(300)))")
             recordMetric(query: query, success: false, elapsed: elapsed, error: msg.isEmpty ? "插件请求失败" : msg)
             return (502, Self.jsonData(["error": msg.isEmpty ? "插件请求失败" : msg]))
         }
@@ -655,6 +737,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
                 finalObject = parsed
             } else {
                 let msg = "插件返回非 JSON：\(String(trimmed.prefix(200)))"
+                log("❌ 插件结果非 JSON [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed)))：\(msg)")
                 recordMetric(query: query, success: false, elapsed: elapsed, error: msg)
                 return (502, Self.jsonData(["error": msg]))
             }
@@ -666,8 +749,10 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         recordMetric(query: query, success: true, elapsed: elapsed)
         guard JSONSerialization.isValidJSONObject(rewritten),
               let outData = try? JSONSerialization.data(withJSONObject: rewritten) else {
+            log("✅ 请求完成 [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed))) bytes=2")
             return (200, Data("{}".utf8))
         }
+        log("✅ 请求完成 [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed))) bytes=\(outData.count)")
         return (200, outData)
     }
 
@@ -709,12 +794,12 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let average = apiLatencyEMA[api] ?? 0
             stateLock.unlock()
             if cold || average <= 0 {
-                // iOS Zero 为解释执行，无 JIT，冷启动搜索给到 25s。
-                return 25
+                // iOS Zero 为解释执行且无 JIT，冷启动搜索含首次 JVM 启动与 dex2jar 转换，放宽至 60s。
+                return 60
             }
-            return max(10, min(25, average * 3))
+            return max(12, min(35, average * 3))
         }
-        return 120
+        return 150
     }
 
     private func buildInputPayload(query: [String: String], api: String, jarPath: URL, requestID: String, deadline: Int) -> [String: Any] {
@@ -808,9 +893,12 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
         if let attrs = try? fm.attributesOfItem(atPath: target.path),
            let size = attrs[.size] as? Int64, size > 0 {
+            log("📦 JAR 命中缓存：\(target.lastPathComponent) (\(size) bytes)")
             return target
         }
 
+        let dlStarted = Date().timeIntervalSince1970
+        log("⬇️ 开始下载 JAR：\(urlString)")
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
         request.setValue("okhttp/4.12.0", forHTTPHeaderField: "User-Agent")
@@ -856,6 +944,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         try data.write(to: tempURL, options: .atomic)
         if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
         try fm.moveItem(at: tempURL, to: target)
+        log("📦 JAR 下载完成：\(target.lastPathComponent) (\(data.count) bytes, \(String(format: "%.2fs", Date().timeIntervalSince1970 - dlStarted)))")
         return target
     }
 
