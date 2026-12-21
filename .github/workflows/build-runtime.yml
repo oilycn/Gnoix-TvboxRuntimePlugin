@@ -1,0 +1,105 @@
+name: Build Apple Runtime (iOS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'runtime-v*'
+
+env:
+  TVBOX_SILICON_REPO: https://github.com/jo32/tvbox-silicon.git
+  TVBOX_SILICON_COMMIT: beefb974eec94ee35a9d022a816b9bad8edf4d15
+
+jobs:
+  build-apple-runtime:
+    name: Build AppleRuntime (iOS device)
+    runs-on: macos-15
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install build tools
+        run: brew install cmake autoconf
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Checkout tvbox-silicon at pinned commit
+        run: |
+          git clone "$TVBOX_SILICON_REPO" tvbox-silicon
+          cd tvbox-silicon
+          git checkout "$TVBOX_SILICON_COMMIT"
+
+      - name: Prepare Maven
+        run: |
+          mkdir -p tvbox-silicon/build/tools
+          MAVEN_DIR="$PWD/tvbox-silicon/build/tools/apache-maven-3.9.9"
+          if [ ! -x "$MAVEN_DIR/bin/mvn" ]; then
+            curl -fsSL -o /tmp/maven.tar.gz \
+              https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.tar.gz
+            tar -xzf /tmp/maven.tar.gz -C tvbox-silicon/build/tools
+          fi
+          echo "MAVEN_BIN=$MAVEN_DIR/bin/mvn" >> "$GITHUB_ENV"
+
+      - name: Cache Apple runtime build
+        uses: actions/cache@v4
+        with:
+          path: |
+            tvbox-silicon/build/apple-runtime/boot-jdk
+            tvbox-silicon/build/apple-runtime/openjdk-mobile/build
+            tvbox-silicon/build/apple-runtime/libffi-ios-3.4.8
+            tvbox-silicon/build/apple-runtime/unicorn-tci
+            tvbox-silicon/build/apple-runtime/unicorn-tci-ios
+            tvbox-silicon/build/apple-runtime/capstone
+            tvbox-silicon/build/apple-runtime/capstone-ios
+            tvbox-silicon/build/apple-runtime/keystone
+            tvbox-silicon/build/apple-runtime/keystone-ios
+            tvbox-silicon/build/apple-runtime/jna
+            tvbox-silicon/build/apple-runtime/jna-headers
+            tvbox-silicon/build/apple-runtime/jna-classes
+            tvbox-silicon/build/apple-runtime/native-ios
+            tvbox-silicon/build/apple-runtime/jlink-ios
+            tvbox-silicon/build/apple-runtime/macosx-host
+            tvbox-silicon/build/JavaHost
+            tvbox-silicon/build/tools/sardine-android-0.9.aar
+          key: apple-runtime-ios-${{ runner.os }}-${{ env.TVBOX_SILICON_COMMIT }}
+
+      - name: Build JavaHost
+        run: |
+          cd tvbox-silicon
+          ./Scripts/build-java-host.sh
+
+      - name: Build OpenJDK Zero static libs (iOS)
+        env:
+          JOBS: 4
+        run: |
+          cd tvbox-silicon
+          ./Scripts/build-apple-jvm.sh ios
+
+      - name: Package Apple runtime
+        env:
+          JOBS: 4
+        run: |
+          cd tvbox-silicon
+          ./Scripts/package-apple-runtime.sh ios
+
+      - name: Show runtime artifact size
+        run: |
+          du -sh tvbox-silicon/build/AppleRuntime/iphoneos
+          find tvbox-silicon/build/AppleRuntime/iphoneos -maxdepth 3 -type f -exec ls -lh {} \;
+
+      - name: Upload Apple runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppleRuntime-ios
+          path: tvbox-silicon/build/AppleRuntime/iphoneos
+          if-no-files-found: error
+          retention-days: 30

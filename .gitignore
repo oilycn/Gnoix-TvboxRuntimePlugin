@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Build output
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+*.gnoixplugin
+*.framework
+*.dSYM
+*.xcuserstate
+xcuserdata/
+
+# Secrets
+*.p12
+*.p8
+*.pem
+*.mobileprovision
+*.env
+!*.example.env
