@@ -1,0 +1,473 @@
+//
+//  TvboxLoopbackHTTPServer.swift
+//  TvboxRuntimePlugin
+//
+//  SPDX-License-Identifier: GPL-3.0-only
+//  纯 POSIX BSD Socket 本机回环 HTTP/1.1 服务器：
+//  - 仅绑定 127.0.0.1（不触发 iOS 本地网络权限弹窗）
+//  - 对齐 scripts/yingmu_bridge/bridge.py 的全部端点（/health、/t4、/batch、/warm、/metrics、/metrics/reset、/upstream/*）
+//
+
+import Darwin
+import Foundation
+import Security
+
+public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
+    public static let shared = TvboxLoopbackHTTPServer()
+
+    public private(set) var port: UInt16 = 0
+    public private(set) var baseURLString: String?
+    public let authToken: String
+
+    private let stateLock = NSLock()
+    private let host: TvboxEmbeddedHost
+    private var listenFD: Int32 = -1
+    private var running = false
+    private let acceptQueue = DispatchQueue(label: "tvbox.http.accept", qos: .userInitiated)
+    private let clientQueue = DispatchQueue(label: "tvbox.http.client", qos: .userInitiated, attributes: .concurrent)
+
+    private static let maxHeaderBytes = 64 * 1024
+    private static let maxBodyBytes = 2 * 1024 * 1024
+
+    private init(host: TvboxEmbeddedHost = .shared) {
+        self.host = host
+        self.authToken = Self.generateToken(byteCount: 16)
+    }
+
+    public func start(preferredPort: UInt16 = 9981) -> Bool {
+        stateLock.lock()
+        if running {
+            stateLock.unlock()
+            return true
+        }
+        stateLock.unlock()
+
+        let bound = createAndBindSocket(preferredPort: preferredPort)
+            ?? createAndBindSocket(preferredPort: 0)
+        guard let (fd, actualPort) = bound else {
+            NSLog("[TvboxRuntime] 启动本机 HTTP 服务失败：无法绑定 127.0.0.1")
+            return false
+        }
+
+        stateLock.lock()
+        self.listenFD = fd
+        self.port = actualPort
+        self.baseURLString = "http://127.0.0.1:\(actualPort)"
+        self.running = true
+        stateLock.unlock()
+
+        NSLog("[TvboxRuntime] 本机 HTTP 服务已启动：%@", self.baseURLString ?? "")
+
+        acceptQueue.async { [weak self] in
+            self?.acceptLoop(listenFD: fd)
+        }
+        return true
+    }
+
+    public func stop() {
+        stateLock.lock()
+        let fd = listenFD
+        listenFD = -1
+        running = false
+        baseURLString = nil
+        port = 0
+        stateLock.unlock()
+        if fd >= 0 {
+            Darwin.close(fd)
+        }
+    }
+
+    private func createAndBindSocket(preferredPort: UInt16) -> (Int32, UInt16)? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = preferredPort.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+
+        guard Darwin.listen(fd, 128) == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &addrLen)
+            }
+        }
+        guard nameResult == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+        return (fd, UInt16(bigEndian: boundAddr.sin_port))
+    }
+
+    private func acceptLoop(listenFD: Int32) {
+        while true {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(listenFD, $0, &clientLen)
+                }
+            }
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            clientQueue.async { [weak self] in
+                self?.handleClient(fd: clientFD)
+            }
+        }
+    }
+
+    // MARK: - HTTP 请求解析与分发
+
+    private struct HTTPRequest {
+        let method: String
+        let target: String
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private func handleClient(fd: Int32) {
+        defer { Darwin.close(fd) }
+        guard let request = readRequest(fd: fd) else {
+            return
+        }
+
+        let comps = URLComponents(string: "http://127.0.0.1\(request.target)")
+        let path = comps?.path ?? request.target
+        var query: [String: String] = [:]
+        for item in comps?.queryItems ?? [] {
+            query[item.name] = item.value ?? ""
+        }
+
+        if path == "/health" && request.method == "GET" {
+            let (status, payload) = host.healthPayload()
+            sendJSON(fd: fd, status: status, object: payload)
+            return
+        }
+
+        if !isAuthorized(headers: request.headers, query: query) {
+            sendJSON(fd: fd, status: 401, object: ["error": "unauthorized"])
+            return
+        }
+
+        if path == "/warm" && request.method == "GET" {
+            let started = host.warmAsync()
+            sendJSON(fd: fd, status: 200, object: ["ok": true, "warming": started])
+            return
+        }
+
+        if path == "/metrics" && request.method == "GET" {
+            sendJSON(fd: fd, status: 200, object: host.metricsPayload())
+            return
+        }
+
+        if path == "/metrics/reset" && request.method == "POST" {
+            host.resetMetrics()
+            sendJSON(fd: fd, status: 200, object: ["ok": true])
+            return
+        }
+
+        if path.hasPrefix("/upstream") && request.method == "GET" {
+            proxyUpstream(clientFD: fd, path: path, query: query, headers: request.headers)
+            return
+        }
+
+        if path == "/t4" && request.method == "GET" {
+            let publicBase = baseURLString ?? "http://127.0.0.1:\(port)"
+            let (status, body) = host.handleT4(query: query, publicBase: publicBase, token: authToken)
+            sendRawJSON(fd: fd, status: status, body: body)
+            return
+        }
+
+        if path == "/batch" && request.method == "POST" {
+            guard !request.body.isEmpty, request.body.count <= Self.maxBodyBytes,
+                  let bodyObj = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                sendJSON(fd: fd, status: 400, object: ["error": "请求体为空、过大或非 JSON"])
+                return
+            }
+            let wd = (bodyObj["wd"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !wd.isEmpty else {
+                sendJSON(fd: fd, status: 400, object: ["error": "缺少 wd"])
+                return
+            }
+            guard let rawSources = bodyObj["sources"] as? [[String: Any]] else {
+                sendJSON(fd: fd, status: 400, object: ["error": "sources 必须是数组"])
+                return
+            }
+            let sources: [[String: String]] = rawSources.prefix(32).map { item in
+                var mapped: [String: String] = [:]
+                for (k, v) in item {
+                    if !(v is NSNull) { mapped[k] = "\(v)" }
+                }
+                return mapped
+            }
+            guard !sources.isEmpty else {
+                sendJSON(fd: fd, status: 400, object: ["error": "sources 为空"])
+                return
+            }
+            let publicBase = baseURLString ?? "http://127.0.0.1:\(port)"
+            let results = host.handleBatch(wd: wd, sources: sources, baseQuery: query, publicBase: publicBase, token: authToken)
+            sendJSON(fd: fd, status: 200, object: ["results": results])
+            return
+        }
+
+        sendJSON(fd: fd, status: 404, object: ["error": "not found"])
+    }
+
+    private func isAuthorized(headers: [String: String], query: [String: String]) -> Bool {
+        if headers["authorization"] == "Bearer \(authToken)" {
+            return true
+        }
+        if query["token"] == authToken {
+            return true
+        }
+        return false
+    }
+
+    private func readRequest(fd: Int32) -> HTTPRequest? {
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+
+        var headerEndRange: Range<Data.Index>?
+        while headerEndRange == nil {
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { return nil }
+            buffer.append(contentsOf: chunk[0..<n])
+            if let found = buffer.range(of: separator) {
+                headerEndRange = found
+            } else if buffer.count > Self.maxHeaderBytes {
+                return nil
+            }
+        }
+
+        guard let endRange = headerEndRange,
+              let headerText = String(data: buffer[..<endRange.lowerBound], encoding: .utf8) else {
+            return nil
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return nil }
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return nil }
+        let method = String(parts[0]).uppercased()
+        let target = String(parts[1])
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[key] = val
+        }
+
+        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+        if contentLength < 0 || contentLength > Self.maxBodyBytes {
+            return nil
+        }
+
+        var body = Data(buffer[endRange.upperBound...])
+        while body.count < contentLength {
+            let remaining = min(chunk.count, contentLength - body.count)
+            let n = Darwin.recv(fd, &chunk, remaining, 0)
+            if n <= 0 { break }
+            body.append(contentsOf: chunk[0..<n])
+        }
+        if body.count > contentLength {
+            body = Data(body.prefix(contentLength))
+        }
+        return HTTPRequest(method: method, target: target, headers: headers, body: body)
+    }
+
+    // MARK: - /upstream 流式代理到本机 127.0.0.1:9978
+
+    private func proxyUpstream(clientFD: Int32, path: String, query: [String: String], headers: [String: String]) {
+        var upstreamPath = String(path.dropFirst("/upstream".count))
+        if !upstreamPath.hasPrefix("/") { upstreamPath = "/" + upstreamPath }
+        var filteredQuery = query
+        filteredQuery.removeValue(forKey: "token")
+        if !filteredQuery.isEmpty {
+            let encoded = filteredQuery.map { k, v in
+                let ek = k.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? k
+                let ev = v.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? v
+                return "\(ek)=\(ev)"
+            }.joined(separator: "&")
+            upstreamPath += "?\(encoded)"
+        }
+
+        guard let url = URL(string: "http://127.0.0.1:9978\(upstreamPath)") else {
+            sendJSON(fd: clientFD, status: 400, object: ["error": "无效的 upstream 地址"])
+            return
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 180
+        for key in ["range", "user-agent", "referer", "cookie", "accept", "accept-encoding"] {
+            if let value = headers[key], !value.isEmpty {
+                req.setValue(value, forHTTPHeaderField: key)
+            }
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var capturedError: Error?
+        var headerSent = false
+
+        let session = URLSession(configuration: .ephemeral, delegate: StreamingProxyDelegate(
+            onResponse: { response in
+                headerSent = true
+                var respLines = ["HTTP/1.1 \(response.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: response.statusCode))"]
+                var hasLength = false
+                for (k, v) in response.allHeaderFields {
+                    let key = "\(k)"
+                    let lower = key.lowercased()
+                    if ["transfer-encoding", "connection", "keep-alive"].contains(lower) { continue }
+                    if lower == "content-length" { hasLength = true }
+                    respLines.append("\(key): \(v)")
+                }
+                if !hasLength {
+                    respLines.append("Transfer-Encoding: chunked")
+                }
+                respLines.append("Connection: close")
+                let headerBlock = respLines.joined(separator: "\r\n") + "\r\n\r\n"
+                _ = Self.writeAll(fd: clientFD, data: Data(headerBlock.utf8))
+                return hasLength
+            },
+            onData: { data, hasLength in
+                if hasLength {
+                    return Self.writeAll(fd: clientFD, data: data)
+                } else {
+                    let prefix = "\(String(data.count, radix: 16).uppercased())\r\n"
+                    guard Self.writeAll(fd: clientFD, data: Data(prefix.utf8)),
+                          Self.writeAll(fd: clientFD, data: data),
+                          Self.writeAll(fd: clientFD, data: Data("\r\n".utf8)) else {
+                        return false
+                    }
+                    return true
+                }
+            },
+            onComplete: { hasLength, error in
+                capturedError = error
+                if headerSent && !hasLength && error == nil {
+                    _ = Self.writeAll(fd: clientFD, data: Data("0\r\n\r\n".utf8))
+                }
+                semaphore.signal()
+            }
+        ), delegateQueue: nil)
+
+        let task = session.dataTask(with: req)
+        task.resume()
+        semaphore.wait()
+        session.finishTasksAndInvalidate()
+
+        if !headerSent, let capturedError {
+            sendJSON(fd: clientFD, status: 502, object: ["error": capturedError.localizedDescription])
+        }
+    }
+
+    // MARK: - 响应写入
+
+    private func sendJSON(fd: Int32, status: Int, object: Any) {
+        let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
+        sendRawJSON(fd: fd, status: status, body: data)
+    }
+
+    private func sendRawJSON(fd: Int32, status: Int, body: Data) {
+        let reason = HTTPURLResponse.localizedString(forStatusCode: status)
+        let header = "HTTP/1.1 \(status) \(reason)\r\n"
+            + "Content-Type: application/json; charset=utf-8\r\n"
+            + "Content-Length: \(body.count)\r\n"
+            + "Cache-Control: no-store\r\n"
+            + "Connection: close\r\n\r\n"
+        _ = Self.writeAll(fd: fd, data: Data(header.utf8))
+        _ = Self.writeAll(fd: fd, data: body)
+    }
+
+    private static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var sent = 0
+            let total = raw.count
+            while sent < total {
+                let n = Darwin.send(fd, base.advanced(by: sent), total - sent, 0)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    return false
+                }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private static func generateToken(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        if status != errSecSuccess {
+            return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private final class StreamingProxyDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let onResponse: (HTTPURLResponse) -> Bool
+    private let onData: (Data, Bool) -> Bool
+    private let onComplete: (Bool, Error?) -> Void
+    private var hasLength = false
+    private var aborted = false
+
+    init(
+        onResponse: @escaping (HTTPURLResponse) -> Bool,
+        onData: @escaping (Data, Bool) -> Bool,
+        onComplete: @escaping (Bool, Error?) -> Void
+    ) {
+        self.onResponse = onResponse
+        self.onData = onData
+        self.onComplete = onComplete
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        hasLength = onResponse(http)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !aborted else { return }
+        if !onData(data, hasLength) {
+            aborted = true
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        onComplete(hasLength, error)
+    }
+}

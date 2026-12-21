@@ -1,0 +1,40 @@
+# 第三方组件与许可声明
+
+`Gnoix-TvboxRuntimePlugin` 按 **GNU General Public License v3.0 (GPL-3.0)** 分发，详见 [LICENSE](./LICENSE)。
+
+本插件为独立可选运行时插件，不与 `Gnoix` 宿主或 `YingMuPlugin` 静态链接；两者仅通过本机回环 HTTP（`127.0.0.1`）与 Gnoix 插件契约（`GnoixPluginKit`）通信。
+
+## 上游依赖
+
+1. **jo32/tvbox-silicon**（固定提交 `beefb974eec94ee35a9d022a816b9bad8edf4d15`）
+   - 许可：GPL-3.0
+   - 用途：`AppleRuntime.m` 原生启动桥接设计、OpenJDK Zero / native bindings 构建脚本与 `JavaHost` 源码。
+   - 本仓库中的 `Sources/Native/TvboxAppleRuntime.m` 基于上游 `Runtime/AppleRuntime/Native/AppleRuntime.m` 适配修改，用于与 Gnoix 宿主共存（移除 `atexit` 强制 `abort` 钩子、避免劫持全局 `stderr`、下调堆上限并增加运行态查询接口）。
+
+2. **openjdk/mobile**（由 `tvbox-silicon` 固定提交 `c1ed06aaef34c8dccf71e236d1ffa20918a77cfb`）
+   - 许可：GPLv2 with Classpath Exception
+   - 用途：iOS arm64 Zero 解释器 JVM 静态库与精简 `lib/modules` 运行时镜像。
+
+3. **unidbg**（`zhkl0228/unidbg`，提交 `c4ced05858a7878f3c68f6df465ae02fa59f6759`）
+   - 许可：Apache-2.0
+   - 用途：ARM64 native guard 模拟框架及其 Unicorn JNI 绑定。
+
+4. **Unicorn Engine (TCI)**（通过 `tvbox-silicon` 构建脚本拉取并应用 `unicorn-apple.patch`）
+   - 许可：GPL-2.0
+   - 用途：无 JIT 的指令集解释模拟。
+
+5. **Capstone Engine**（`zhkl0228/capstone`，提交 `aecd7d0b2bee96643f7ed2c100399afde6d44bce`）
+   - 许可：BSD-3-Clause
+   - 用途：反汇编绑定。
+
+6. **Keystone Engine**（`keystone-engine/keystone`，提交 `0d9567f08c0c23e8f604b2cad3d49450c93cfb40`）
+   - 许可：GPL-2.0
+   - 用途：汇编器静态库绑定。
+
+7. **JNA (Java Native Access)**（提交 `8230fd9c023246e331601690a2afb82f37e6d4b6`）
+   - 许可：LGPL-2.1-or-later OR Apache-2.0
+   - 用途：Java 到静态原生符号的映射调度。
+
+8. **libffi 3.4.8**
+   - 许可：MIT
+   - 用途：OpenJDK Zero 与 JNA 所需的外部函数调用接口。

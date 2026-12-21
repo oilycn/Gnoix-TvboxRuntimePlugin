@@ -1,0 +1,1001 @@
+//
+//  TvboxEmbeddedHost.swift
+//  TvboxRuntimePlugin
+//
+//  SPDX-License-Identifier: GPL-3.0-only
+//  封装内嵌 OpenJDK Zero 运行时的 8MB 大栈工作池、JAR 缓存、响应合并与按源统计。
+//
+
+import CryptoKit
+import Foundation
+
+// MARK: - 原生 C 桥接符号
+
+@_silgen_name("TVAppleRuntimeRequest")
+private func nativeRuntimeRequest(_ resourcePath: UnsafePointer<CChar>, _ requestJSON: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("TVAppleRuntimeTrimIfStarted")
+private func nativeRuntimeTrimIfStarted(_ resourcePath: UnsafePointer<CChar>)
+
+@_silgen_name("TVAppleRuntimeIsStarted")
+private func nativeRuntimeIsStarted() -> Bool
+
+@_silgen_name("TVAppleRuntimeHasFailed")
+private func nativeRuntimeHasFailed() -> Bool
+
+@_silgen_name("TVAppleRuntimeHeapLimitMB")
+private func nativeRuntimeHeapLimitMB() -> UInt64
+
+@_silgen_name("TVAppleRuntimeCopyLastError")
+private func nativeRuntimeCopyLastError() -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("TVAppleRuntimeCopyLogPath")
+private func nativeRuntimeCopyLogPath() -> UnsafeMutablePointer<CChar>?
+
+// MARK: - 统计与快照模型
+
+public struct TvboxQueueStats: Sendable {
+    public var active: Int
+    public var waiting: Int
+    public var completed: Int
+    public var failed: Int
+}
+
+public struct TvboxSourceMetric: Codable, Identifiable, Sendable {
+    public var id: String { key }
+    public var key: String
+    public var success: Int
+    public var failure: Int
+    public var totalLatency: Double
+    public var lastLatency: Double
+    public var lastError: String
+    public var lastSeen: Int
+
+    public var avgLatency: Double {
+        let denom = max(1, success)
+        return (totalLatency / Double(denom) * 100).rounded() / 100
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key, success, failure, totalLatency, lastLatency, lastError, lastSeen
+    }
+
+    public init(key: String, success: Int = 0, failure: Int = 0, totalLatency: Double = 0, lastLatency: Double = 0, lastError: String = "", lastSeen: Int = 0) {
+        self.key = key
+        self.success = success
+        self.failure = failure
+        self.totalLatency = totalLatency
+        self.lastLatency = lastLatency
+        self.lastError = lastError
+        self.lastSeen = lastSeen
+    }
+}
+
+public struct TvboxRuntimeSnapshot: Sendable {
+    public let isAvailable: Bool
+    public let runtimeVersion: String
+    public let resourcePath: String
+    public let jvmStarted: Bool
+    public let jvmFailed: Bool
+    public let heapLimitMB: UInt64
+    public let lastError: String
+    public let logPath: String
+    public let queue: TvboxQueueStats
+    public let cacheBytes: Int64
+    public let warming: Bool
+    public let maxConcurrency: Int
+    public let metrics: [TvboxSourceMetric]
+}
+
+// MARK: - 大栈 JNI 调用器（必须 >= 8MB 栈，绝不能在 GCD 默认 512KB 线程上调用）
+
+private final class TvboxLargeStackRunner {
+    private static let stackSize = 8 * 1024 * 1024
+
+    static func run<T>(name: String, work: @escaping () -> T) -> T {
+        let semaphore = DispatchSemaphore(value: 0)
+        var output: T!
+        let thread = Thread {
+            output = work()
+            semaphore.signal()
+        }
+        thread.name = name
+        thread.stackSize = stackSize
+        thread.qualityOfService = .userInitiated
+        thread.start()
+        semaphore.wait()
+        return output
+    }
+
+    static func runAsync(name: String, work: @escaping () -> Void) {
+        let thread = Thread {
+            work()
+        }
+        thread.name = name
+        thread.stackSize = stackSize
+        thread.qualityOfService = .utility
+        thread.start()
+    }
+}
+
+// MARK: - 核心运行时管理器
+
+public final class TvboxEmbeddedHost: @unchecked Sendable {
+    public static let shared = TvboxEmbeddedHost()
+    public static let serviceVersion = "1.0.0"
+
+    /// iOS 内存紧张，默认并发上限设为 3（可通过 UserDefaults 覆盖，范围 1...5）。
+    public let maxConcurrency: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "TvboxRuntime.MaxConcurrency")
+        if saved >= 1 && saved <= 5 { return saved }
+        return 3
+    }()
+
+    private static let maxJarBytes = 64 * 1024 * 1024
+    private static let responseCacheLimit = 256
+
+    private let stateLock = NSLock()
+    private let jarLock = NSLock()
+    private let cacheLock = NSLock()
+    private let warmLock = NSLock()
+    private let concurrencySemaphore: DispatchSemaphore
+
+    private var queueStats = TvboxQueueStats(active: 0, waiting: 0, completed: 0, failed: 0)
+    private var detailIDs: [String: String] = [:]
+    private var loadedAPIs: Set<String> = []
+    private var apiLatencyEMA: [String: Double] = [:]
+    private var metrics: [String: TvboxSourceMetric] = [:]
+    private var lastMetricsSave: TimeInterval = 0
+    private var lastSourceSave: TimeInterval = 0
+    private var isWarming = false
+
+    private struct CachedEntry {
+        let expiresAt: TimeInterval
+        let status: Int
+        let body: Data
+    }
+
+    private final class InflightWaiter {
+        let semaphore = DispatchSemaphore(value: 0)
+    }
+
+    private var responseCache: [String: CachedEntry] = [:]
+    private var inflightWaiters: [String: [InflightWaiter]] = [:]
+
+    private let urlSession: URLSession
+
+    public let resourcePath: String
+    public let storageRoot: URL
+    private let jarsDir: URL
+    private let runtimesDir: URL
+    private let sitesDir: URL
+    private let metricsFile: URL
+    private let sourcesFile: URL
+
+    private init() {
+        self.concurrencySemaphore = DispatchSemaphore(value: maxConcurrency)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 120
+        self.urlSession = URLSession(configuration: config)
+
+        let bundle = Bundle(for: TvboxEmbeddedHost.self)
+        self.resourcePath = bundle.resourcePath ?? Bundle.main.resourcePath ?? ""
+
+        let fm = FileManager.default
+        let baseDir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let root = baseDir.appendingPathComponent("GnoixTvboxRuntime", isDirectory: true)
+        self.storageRoot = root
+        self.jarsDir = root.appendingPathComponent("jars", isDirectory: true)
+        self.runtimesDir = root.appendingPathComponent("runtimes", isDirectory: true)
+        self.sitesDir = root.appendingPathComponent("sites", isDirectory: true)
+        self.metricsFile = root.appendingPathComponent("metrics.json")
+        self.sourcesFile = root.appendingPathComponent("last_sources.json")
+
+        for dir in [root, jarsDir, runtimesDir, sitesDir] {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        var mutableRoot = root
+        try? mutableRoot.setResourceValues(resourceValues)
+
+        loadMetrics()
+    }
+
+    // MARK: - 状态查询
+
+    public var isAvailable: Bool {
+        let fm = FileManager.default
+        let hostJar = (resourcePath as NSString).appendingPathComponent("JavaHost/host.jar")
+        let bindingsJar = (resourcePath as NSString).appendingPathComponent("JavaHost/apple-bindings.jar")
+        let modulesFile = (resourcePath as NSString).appendingPathComponent("lib/lib/modules")
+        return fm.fileExists(atPath: hostJar)
+            && fm.fileExists(atPath: bindingsJar)
+            && fm.fileExists(atPath: modulesFile)
+    }
+
+    public var runtimeVersion: String {
+        let path = (resourcePath as NSString).appendingPathComponent("runtime-version")
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return "未知" }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "未知" : trimmed
+    }
+
+    public var jvmStarted: Bool { nativeRuntimeIsStarted() }
+    public var jvmFailed: Bool { nativeRuntimeHasFailed() }
+    public var heapLimitMB: UInt64 { nativeRuntimeHeapLimitMB() }
+
+    public var lastError: String {
+        guard let ptr = nativeRuntimeCopyLastError() else { return "" }
+        defer { free(ptr) }
+        return String(cString: ptr)
+    }
+
+    public var logPath: String {
+        guard let ptr = nativeRuntimeCopyLogPath() else { return "" }
+        defer { free(ptr) }
+        return String(cString: ptr)
+    }
+
+    public func readRecentLog(maxBytes: Int = 32 * 1024) -> String {
+        let path = logPath
+        guard !path.isEmpty, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            return "暂无运行时日志。"
+        }
+        let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
+        return String(decoding: slice, as: UTF8.self)
+    }
+
+    public func healthPayload() -> (status: Int, body: [String: Any]) {
+        let available = isAvailable
+        let failed = jvmFailed
+        let started = jvmStarted
+        let ok = available && !failed
+
+        stateLock.lock()
+        let stats = queueStats
+        stateLock.unlock()
+
+        warmLock.lock()
+        let warming = isWarming
+        warmLock.unlock()
+
+        let detail: [String: Any] = [
+            "alive": ok,
+            "started": started,
+            "failed": failed,
+            "heapLimitMB": heapLimitMB,
+            "runtimeVersion": runtimeVersion,
+            "lastError": lastError
+        ]
+        let payload: [String: Any] = [
+            "ok": ok,
+            "service": "gnoix-tvbox-runtime",
+            "version": Self.serviceVersion,
+            "mode": "on-device",
+            "warming": warming,
+            "java": ok,
+            "javaStarted": started,
+            "javaDetail": detail,
+            "queue": [
+                "active": stats.active,
+                "waiting": stats.waiting,
+                "completed": stats.completed,
+                "failed": stats.failed
+            ]
+        ]
+        return (ok ? 200 : 503, payload)
+    }
+
+    public func metricsPayload() -> [String: Any] {
+        stateLock.lock()
+        let snapshot = metrics
+        stateLock.unlock()
+
+        var sourcesDict: [String: Any] = [:]
+        for (key, item) in snapshot {
+            sourcesDict[key] = [
+                "success": item.success,
+                "failure": item.failure,
+                "totalLatency": item.totalLatency,
+                "lastLatency": item.lastLatency,
+                "avgLatency": item.avgLatency,
+                "lastError": item.lastError,
+                "lastSeen": item.lastSeen
+            ]
+        }
+        return ["sources": sourcesDict, "count": sourcesDict.count]
+    }
+
+    public func snapshot() -> TvboxRuntimeSnapshot {
+        stateLock.lock()
+        let stats = queueStats
+        let sortedMetrics = metrics.values.sorted { lhs, rhs in
+            if lhs.lastSeen == rhs.lastSeen { return lhs.key < rhs.key }
+            return lhs.lastSeen > rhs.lastSeen
+        }
+        stateLock.unlock()
+
+        warmLock.lock()
+        let warming = isWarming
+        warmLock.unlock()
+
+        return TvboxRuntimeSnapshot(
+            isAvailable: isAvailable,
+            runtimeVersion: runtimeVersion,
+            resourcePath: resourcePath,
+            jvmStarted: jvmStarted,
+            jvmFailed: jvmFailed,
+            heapLimitMB: heapLimitMB,
+            lastError: lastError,
+            logPath: logPath,
+            queue: stats,
+            cacheBytes: calculateCacheBytes(),
+            warming: warming,
+            maxConcurrency: maxConcurrency,
+            metrics: sortedMetrics
+        )
+    }
+
+    // MARK: - 维护操作
+
+    public func trimIfStarted() {
+        guard isAvailable else { return }
+        resourcePath.withCString { nativeRuntimeTrimIfStarted($0) }
+    }
+
+    public func resetMetrics() {
+        stateLock.lock()
+        metrics.removeAll()
+        loadedAPIs.removeAll()
+        apiLatencyEMA.removeAll()
+        lastMetricsSave = 0
+        stateLock.unlock()
+        try? FileManager.default.removeItem(at: metricsFile)
+    }
+
+    public func clearCache() {
+        let fm = FileManager.default
+        cacheLock.lock()
+        responseCache.removeAll()
+        cacheLock.unlock()
+
+        jarLock.lock()
+        for dir in [jarsDir, runtimesDir, sitesDir] {
+            if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for item in items { try? fm.removeItem(at: item) }
+            }
+        }
+        jarLock.unlock()
+        try? fm.removeItem(at: sourcesFile)
+    }
+
+    private func calculateCacheBytes() -> Int64 {
+        let fm = FileManager.default
+        var total: Int64 = 0
+        for dir in [jarsDir, runtimesDir, sitesDir] {
+            guard let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
+            for case let fileURL as URL in enumerator {
+                if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                    total += Int64(size)
+                }
+            }
+        }
+        return total
+    }
+
+    // MARK: - 对外 /t4 执行入口（含缓存、并发合并、限流）
+
+    public func handleT4(query: [String: String], publicBase: String, token: String) -> (status: Int, body: Data) {
+        let cacheKey = Self.responseCacheKey(query: query, publicBase: publicBase)
+
+        while true {
+            cacheLock.lock()
+            let now = Date().timeIntervalSince1970
+            if let entry = responseCache[cacheKey] {
+                if entry.expiresAt > now {
+                    cacheLock.unlock()
+                    return (entry.status, entry.body)
+                }
+                responseCache.removeValue(forKey: cacheKey)
+            }
+            if inflightWaiters[cacheKey] != nil {
+                let waiter = InflightWaiter()
+                inflightWaiters[cacheKey]?.append(waiter)
+                cacheLock.unlock()
+
+                stateLock.lock()
+                queueStats.waiting += 1
+                stateLock.unlock()
+
+                let result = waiter.semaphore.wait(timeout: .now() + 20)
+
+                stateLock.lock()
+                queueStats.waiting = max(0, queueStats.waiting - 1)
+                stateLock.unlock()
+
+                if result == .timedOut {
+                    return (504, Self.jsonData(["error": "相同请求仍在执行，请稍后重试"]))
+                }
+                cacheLock.lock()
+                let fresh = responseCache[cacheKey]
+                cacheLock.unlock()
+                if let fresh, fresh.expiresAt > Date().timeIntervalSince1970 {
+                    return (fresh.status, fresh.body)
+                }
+                return (502, Self.jsonData(["error": "相同请求未返回有效结果"]))
+            }
+            inflightWaiters[cacheKey] = []
+            cacheLock.unlock()
+            break
+        }
+
+        stateLock.lock()
+        queueStats.waiting += 1
+        stateLock.unlock()
+
+        concurrencySemaphore.wait()
+
+        stateLock.lock()
+        queueStats.waiting = max(0, queueStats.waiting - 1)
+        queueStats.active += 1
+        stateLock.unlock()
+
+        let (status, body) = executeSpiderRequest(query: query, publicBase: publicBase, token: token)
+
+        stateLock.lock()
+        queueStats.active = max(0, queueStats.active - 1)
+        if (200..<300).contains(status) {
+            queueStats.completed += 1
+        } else {
+            queueStats.failed += 1
+        }
+        stateLock.unlock()
+
+        concurrencySemaphore.signal()
+
+        let ttl = Self.responseTTL(query: query)
+        cacheLock.lock()
+        if status == 200 || status == 502 {
+            let effectiveTTL = status == 200 ? ttl : min(ttl, 5)
+            responseCache[cacheKey] = CachedEntry(
+                expiresAt: Date().timeIntervalSince1970 + effectiveTTL,
+                status: status,
+                body: body
+            )
+            if responseCache.count > Self.responseCacheLimit {
+                let now = Date().timeIntervalSince1970
+                responseCache = responseCache.filter { $0.value.expiresAt > now }
+            }
+        }
+        let waiters = inflightWaiters.removeValue(forKey: cacheKey) ?? []
+        cacheLock.unlock()
+        for waiter in waiters { waiter.semaphore.signal() }
+
+        return (status, body)
+    }
+
+    public func handleBatch(wd: String, sources: [[String: String]], baseQuery: [String: String], publicBase: String, token: String) -> [[String: Any]] {
+        let limited = Array(sources.prefix(32))
+        var results = Array<[String: Any]?>(repeating: nil, count: limited.count)
+        let lock = NSLock()
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "tvbox.batch", attributes: .concurrent)
+
+        for (index, source) in limited.enumerated() {
+            group.enter()
+            queue.async {
+                var item = baseQuery
+                for (k, v) in source { item[k] = v }
+                item["wd"] = wd
+                if item["pg"] == nil || item["pg"]?.isEmpty == true { item["pg"] = "1" }
+                let started = Date().timeIntervalSince1970
+                let (status, data) = self.handleT4(query: item, publicBase: publicBase, token: token)
+                let elapsed = ((Date().timeIntervalSince1970 - started) * 100).rounded() / 100
+                let key = item["key"] ?? item["api"] ?? ""
+                let entry: [String: Any]
+                if let obj = try? JSONSerialization.jsonObject(with: data) {
+                    if (200..<300).contains(status) {
+                        entry = ["key": key, "status": status, "payload": obj, "elapsed": elapsed]
+                    } else {
+                        let msg = (obj as? [String: Any])?["error"] as? String ?? "请求失败"
+                        entry = ["key": key, "status": status, "error": msg, "elapsed": elapsed]
+                    }
+                } else {
+                    entry = ["key": key, "status": status, "error": "无效 JSON 响应", "elapsed": elapsed]
+                }
+                lock.lock()
+                results[index] = entry
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.wait()
+        return results.compactMap { $0 }
+    }
+
+    // MARK: - 后台预热
+
+    @discardableResult
+    public func warmAsync() -> Bool {
+        warmLock.lock()
+        if isWarming {
+            warmLock.unlock()
+            return false
+        }
+        isWarming = true
+        warmLock.unlock()
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.warmLock.lock()
+                self.isWarming = false
+                self.warmLock.unlock()
+            }
+            self.runWarm()
+        }
+        return true
+    }
+
+    private func runWarm() {
+        guard isAvailable else { return }
+        guard let data = try? Data(contentsOf: sourcesFile),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] else {
+            return
+        }
+        let entries = Array(dict.values.suffix(2))
+        for entry in entries {
+            guard waitIdle(seconds: 20) else { continue }
+            var homeQuery = entry
+            homeQuery["pg"] = "1"
+            let _ = executeSpiderRequest(query: homeQuery, publicBase: "", token: "")
+            guard waitIdle(seconds: 20) else { continue }
+            var searchQuery = entry
+            searchQuery["wd"] = "测试"
+            searchQuery["pg"] = "1"
+            let (status, _) = executeSpiderRequest(query: searchQuery, publicBase: "", token: "")
+            if (200..<300).contains(status), let api = entry["api"]?.trimmingCharacters(in: .whitespacesAndNewlines), !api.isEmpty {
+                stateLock.lock()
+                loadedAPIs.insert(api)
+                stateLock.unlock()
+            }
+        }
+    }
+
+    private func waitIdle(seconds: TimeInterval) -> Bool {
+        let deadline = Date().timeIntervalSince1970 + seconds
+        while Date().timeIntervalSince1970 < deadline {
+            stateLock.lock()
+            let active = queueStats.active
+            stateLock.unlock()
+            if active == 0 { return true }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        return false
+    }
+
+    // MARK: - 单次请求执行
+
+    private func executeSpiderRequest(query: [String: String], publicBase: String, token: String) -> (status: Int, body: Data) {
+        let started = Date().timeIntervalSince1970
+        guard isAvailable else {
+            let err = "本机 TVBox 运行时缺少 AppleRuntime 资源（JavaHost 或 lib/lib/modules）"
+            recordMetric(query: query, success: false, elapsed: Date().timeIntervalSince1970 - started, error: err)
+            return (503, Self.jsonData(["error": err]))
+        }
+
+        let api = (query["api"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard api.hasPrefix("csp_") else {
+            return (400, Self.jsonData(["error": "不支持的 api：\(api)"]))
+        }
+
+        let rawSpider = (query["spider"] ?? query["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let jarPath: URL
+        do {
+            jarPath = try resolveJar(raw: rawSpider)
+        } catch {
+            let msg = error.localizedDescription
+            recordMetric(query: query, success: false, elapsed: Date().timeIntervalSince1970 - started, error: msg)
+            return (502, Self.jsonData(["error": msg]))
+        }
+
+        recordSource(query: query)
+
+        let timeout = effectiveTimeout(for: query, api: api)
+        let requestID = UUID().uuidString
+        let payload = buildInputPayload(query: query, api: api, jarPath: jarPath, requestID: requestID, deadline: Int(timeout))
+        guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
+              let payloadJSON = String(data: payloadData, encoding: .utf8) else {
+            return (500, Self.jsonData(["error": "构造运行时请求 JSON 失败"]))
+        }
+
+        guard let rawResponse = invokeNative(json: payloadJSON, requestID: requestID, timeout: timeout) else {
+            let msg = "插件请求超时（\(Int(timeout))s）"
+            recordMetric(query: query, success: false, elapsed: Date().timeIntervalSince1970 - started, error: msg)
+            return (504, Self.jsonData(["error": msg]))
+        }
+
+        let elapsed = Date().timeIntervalSince1970 - started
+        guard let envData = rawResponse.data(using: .utf8),
+              let envelope = try? JSONSerialization.jsonObject(with: envData) as? [String: Any] else {
+            let msg = "JVM 返回非 JSON：\(String(rawResponse.prefix(200)))"
+            recordMetric(query: query, success: false, elapsed: elapsed, error: msg)
+            return (502, Self.jsonData(["error": msg]))
+        }
+
+        if let errorObj = envelope["error"] {
+            let msg = "\(errorObj)"
+            recordMetric(query: query, success: false, elapsed: elapsed, error: msg.isEmpty ? "插件请求失败" : msg)
+            return (502, Self.jsonData(["error": msg.isEmpty ? "插件请求失败" : msg]))
+        }
+
+        stateLock.lock()
+        loadedAPIs.insert(api)
+        if let wd = query["wd"], !wd.isEmpty {
+            let prev = apiLatencyEMA[api] ?? 0
+            apiLatencyEMA[api] = prev <= 0 ? elapsed : prev * 0.7 + elapsed * 0.3
+        }
+        stateLock.unlock()
+
+        let resultValue = envelope["result"]
+        let finalObject: Any
+        if resultValue == nil || resultValue is NSNull {
+            finalObject = [String: Any]()
+        } else if let str = resultValue as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                finalObject = [String: Any]()
+            } else if let strData = trimmed.data(using: .utf8),
+                      let parsed = try? JSONSerialization.jsonObject(with: strData) {
+                finalObject = parsed
+            } else {
+                let msg = "插件返回非 JSON：\(String(trimmed.prefix(200)))"
+                recordMetric(query: query, success: false, elapsed: elapsed, error: msg)
+                return (502, Self.jsonData(["error": msg]))
+            }
+        } else {
+            finalObject = resultValue as Any
+        }
+
+        let rewritten = Self.rewriteLocalProxy(value: finalObject, publicBase: publicBase, token: token)
+        recordMetric(query: query, success: true, elapsed: elapsed)
+        guard JSONSerialization.isValidJSONObject(rewritten),
+              let outData = try? JSONSerialization.data(withJSONObject: rewritten) else {
+            return (200, Data("{}".utf8))
+        }
+        return (200, outData)
+    }
+
+    private func invokeNative(json: String, requestID: String, timeout: TimeInterval) -> String? {
+        let done = DispatchSemaphore(value: 0)
+        var response: String?
+        let resources = resourcePath
+
+        TvboxLargeStackRunner.runAsync(name: "tvbox-req-\(requestID.prefix(8))") {
+            let result: String? = resources.withCString { resPtr in
+                json.withCString { reqPtr in
+                    guard let outPtr = nativeRuntimeRequest(resPtr, reqPtr) else { return nil }
+                    defer { free(outPtr) }
+                    return String(cString: outPtr)
+                }
+            }
+            response = result
+            done.signal()
+        }
+
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            let cancelJSON = "{\"command\":\"cancel\",\"request\":\"\(requestID)\"}"
+            TvboxLargeStackRunner.runAsync(name: "tvbox-cancel-\(requestID.prefix(8))") {
+                resources.withCString { resPtr in
+                    cancelJSON.withCString { cmdPtr in
+                        if let ptr = nativeRuntimeRequest(resPtr, cmdPtr) { free(ptr) }
+                    }
+                }
+            }
+            return nil
+        }
+        return response
+    }
+
+    private func effectiveTimeout(for query: [String: String], api: String) -> TimeInterval {
+        if let wd = query["wd"], !wd.isEmpty {
+            stateLock.lock()
+            let cold = !loadedAPIs.contains(api)
+            let average = apiLatencyEMA[api] ?? 0
+            stateLock.unlock()
+            if cold || average <= 0 {
+                // iOS Zero 为解释执行，无 JIT，冷启动搜索给到 25s。
+                return 25
+            }
+            return max(10, min(25, average * 3))
+        }
+        return 120
+    }
+
+    private func buildInputPayload(query: [String: String], api: String, jarPath: URL, requestID: String, deadline: Int) -> [String: Any] {
+        let key = (query["key"] ?? query["siteKey"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = query["ext"] ?? ""
+        let jarHash = Self.sha256Hex(jarPath.path)
+        let sessionKey = "\(key)|\(api)|\(String(ext.prefix(200)))"
+        let sessionID = String(Self.sha256Hex(sessionKey).prefix(32))
+
+        let runtimeDir = runtimesDir.appendingPathComponent(jarHash, isDirectory: true)
+        let siteDir = sitesDir.appendingPathComponent(Self.sanitize(key), isDirectory: true)
+        try? FileManager.default.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: siteDir, withIntermediateDirectories: true)
+
+        var params: [String: Any] = [:]
+        if let play = query["play"], !play.isEmpty {
+            stateLock.lock()
+            let detailID = detailIDs[sessionID] ?? ""
+            stateLock.unlock()
+            params["play"] = play
+            params["flag"] = query["flag"] ?? ""
+            if !detailID.isEmpty {
+                params["detailID"] = detailID
+            }
+        } else if let ids = query["ids"], !ids.isEmpty {
+            params["ids"] = ids
+            stateLock.lock()
+            detailIDs[sessionID] = ids
+            stateLock.unlock()
+        } else if let wd = query["wd"], !wd.isEmpty {
+            params["wd"] = wd
+            params["pg"] = (query["pg"]?.isEmpty == false) ? query["pg"]! : "1"
+        } else if let t = query["t"], !t.isEmpty {
+            params["t"] = t
+            params["pg"] = (query["pg"]?.isEmpty == false) ? query["pg"]! : "1"
+        }
+
+        return [
+            "runtime": jarHash,
+            "runtimeCache": runtimeDir.path,
+            "jar": jarPath.path,
+            "session": sessionID,
+            "cache": siteDir.path,
+            "key": key,
+            "api": api,
+            "ext": ext,
+            "deadline": deadline,
+            "request": requestID,
+            "params": params
+        ]
+    }
+
+    // MARK: - JAR 下载与 MD5 缓存
+
+    private func resolveJar(raw: String) throws -> URL {
+        guard !raw.isEmpty else {
+            throw NSError(domain: "TvboxRuntime", code: 1, userInfo: [NSLocalizedDescriptionKey: "请求缺少 spider/jar 地址"])
+        }
+        let parts = raw.components(separatedBy: ";md5;")
+        let urlString = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest: String = parts.count > 1
+            ? parts[1].components(separatedBy: ";")[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            : ""
+
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            throw NSError(domain: "TvboxRuntime", code: 2, userInfo: [NSLocalizedDescriptionKey: "不支持的 JAR 地址：\(urlString)"])
+        }
+
+        let urlKey = String(Self.sha256Hex(urlString).prefix(16))
+        let fileName = digest.isEmpty ? "\(urlKey).jar" : "\(urlKey)-\(String(digest.prefix(12))).jar"
+        let target = jarsDir.appendingPathComponent(fileName)
+
+        jarLock.lock()
+        defer { jarLock.unlock() }
+
+        let fm = FileManager.default
+        if !digest.isEmpty, let existing = try? fm.contentsOfDirectory(at: jarsDir, includingPropertiesForKeys: nil) {
+            for item in existing {
+                let name = item.lastPathComponent
+                if name.hasPrefix("\(urlKey)-") && item != target {
+                    try? fm.removeItem(at: item)
+                }
+            }
+            let legacy = jarsDir.appendingPathComponent("\(urlKey).jar")
+            if fm.fileExists(atPath: legacy.path) {
+                try? fm.removeItem(at: legacy)
+            }
+        }
+
+        if let attrs = try? fm.attributesOfItem(atPath: target.path),
+           let size = attrs[.size] as? Int64, size > 0 {
+            return target
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 60
+        request.setValue("okhttp/4.12.0", forHTTPHeaderField: "User-Agent")
+
+        let downloadSemaphore = DispatchSemaphore(value: 0)
+        var downloadedData: Data?
+        var downloadError: Error?
+
+        let task = urlSession.dataTask(with: request) { data, response, error in
+            if let error {
+                downloadError = error
+            } else if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                downloadError = NSError(domain: "TvboxRuntime", code: http.statusCode,
+                                        userInfo: [NSLocalizedDescriptionKey: "下载 JAR 失败（HTTP \(http.statusCode)）"])
+            } else if let data {
+                downloadedData = data
+            } else {
+                downloadError = NSError(domain: "TvboxRuntime", code: 3, userInfo: [NSLocalizedDescriptionKey: "下载 JAR 返回空内容"])
+            }
+            downloadSemaphore.signal()
+        }
+        task.resume()
+        downloadSemaphore.wait()
+
+        if let downloadError { throw downloadError }
+        guard let data = downloadedData else {
+            throw NSError(domain: "TvboxRuntime", code: 3, userInfo: [NSLocalizedDescriptionKey: "下载 JAR 失败"])
+        }
+        guard data.count >= 1024 else {
+            throw NSError(domain: "TvboxRuntime", code: 4, userInfo: [NSLocalizedDescriptionKey: "JAR 内容过小：\(data.count) 字节"])
+        }
+        guard data.count <= Self.maxJarBytes else {
+            throw NSError(domain: "TvboxRuntime", code: 5, userInfo: [NSLocalizedDescriptionKey: "JAR 体积超过 64 MB 上限"])
+        }
+        if !digest.isEmpty {
+            let actual = Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            if actual != digest {
+                NSLog("[TvboxRuntime] JAR md5 不一致：%@ 声明=%@ 实际=%@", urlString, digest, actual)
+            }
+        }
+
+        let tempURL = target.appendingPathExtension("part")
+        try data.write(to: tempURL, options: .atomic)
+        if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
+        try fm.moveItem(at: tempURL, to: target)
+        return target
+    }
+
+    // MARK: - 统计与源记录
+
+    private func recordMetric(query: [String: String], success: Bool, elapsed: Double, error: String = "") {
+        let name = (query["key"]?.isEmpty == false ? query["key"] : query["api"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
+        let now = Date().timeIntervalSince1970
+        var shouldSave = false
+
+        stateLock.lock()
+        var item = metrics[name] ?? TvboxSourceMetric(key: name)
+        if success {
+            item.success += 1
+            item.totalLatency += elapsed
+            item.lastLatency = (elapsed * 100).rounded() / 100
+            item.lastError = ""
+        } else {
+            item.failure += 1
+            item.lastError = String(error.prefix(200))
+        }
+        item.lastSeen = Int(now)
+        metrics[name] = item
+        if now - lastMetricsSave > 5 {
+            lastMetricsSave = now
+            shouldSave = true
+        }
+        let snapshot = shouldSave ? metrics : nil
+        stateLock.unlock()
+
+        if let snapshot {
+            saveMetrics(snapshot)
+        }
+    }
+
+    private func loadMetrics() {
+        guard let data = try? Data(contentsOf: metricsFile),
+              let decoded = try? JSONDecoder().decode([String: TvboxSourceMetric].self, from: data) else {
+            return
+        }
+        metrics = decoded
+    }
+
+    private func saveMetrics(_ snapshot: [String: TvboxSourceMetric]) {
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        let temp = metricsFile.appendingPathExtension("tmp")
+        try? data.write(to: temp, options: .atomic)
+        try? FileManager.default.removeItem(at: metricsFile)
+        try? FileManager.default.moveItem(at: temp, to: metricsFile)
+    }
+
+    private func recordSource(query: [String: String]) {
+        let spider = (query["spider"] ?? query["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let api = (query["api"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !spider.isEmpty, api.hasPrefix("csp_") else { return }
+
+        let now = Date().timeIntervalSince1970
+        stateLock.lock()
+        if now - lastSourceSave < 5 {
+            stateLock.unlock()
+            return
+        }
+        lastSourceSave = now
+        stateLock.unlock()
+
+        var dataDict: [String: [String: String]] = [:]
+        if let raw = try? Data(contentsOf: sourcesFile),
+           let parsed = try? JSONSerialization.jsonObject(with: raw) as? [String: [String: String]] {
+            dataDict = parsed
+        }
+        let key = String(Self.sha256Hex(spider).prefix(16))
+        dataDict[key] = [
+            "spider": spider,
+            "api": api,
+            "key": (query["key"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            "ext": (query["ext"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        ]
+        while dataDict.count > 6, let firstKey = dataDict.keys.sorted().first {
+            dataDict.removeValue(forKey: firstKey)
+        }
+        if let out = try? JSONSerialization.data(withJSONObject: dataDict) {
+            let temp = sourcesFile.appendingPathExtension("tmp")
+            try? out.write(to: temp, options: .atomic)
+            try? FileManager.default.removeItem(at: sourcesFile)
+            try? FileManager.default.moveItem(at: temp, to: sourcesFile)
+        }
+    }
+
+    // MARK: - 工具方法
+
+    private static func responseCacheKey(query: [String: String], publicBase: String) -> String {
+        let fields = ["api", "key", "ext", "spider", "ac", "t", "pg", "wd", "ids", "play", "flag"]
+        let raw = fields.map { "\($0)=\(query[$0] ?? "")" }.joined(separator: "|") + "|base=\(publicBase)"
+        return sha256Hex(raw)
+    }
+
+    private static func responseTTL(query: [String: String]) -> TimeInterval {
+        if let play = query["play"], !play.isEmpty { return 60 }
+        if let wd = query["wd"], !wd.isEmpty { return 300 }
+        if let ids = query["ids"], !ids.isEmpty { return 600 }
+        return 120
+    }
+
+    private static func rewriteLocalProxy(value: Any, publicBase: String, token: String) -> Any {
+        guard !publicBase.isEmpty else { return value }
+        if let dict = value as? [String: Any] {
+            var next: [String: Any] = [:]
+            for (k, v) in dict { next[k] = rewriteLocalProxy(value: v, publicBase: publicBase, token: token) }
+            return next
+        }
+        if let arr = value as? [Any] {
+            return arr.map { rewriteLocalProxy(value: $0, publicBase: publicBase, token: token) }
+        }
+        if let str = value as? String {
+            for prefix in ["http://127.0.0.1:9978", "http://localhost:9978"] where str.hasPrefix(prefix) {
+                var url = publicBase + "/upstream" + String(str.dropFirst(prefix.count))
+                if !token.isEmpty {
+                    let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
+                    url += (url.contains("?") ? "&" : "?") + "token=\(encoded)"
+                }
+                return url
+            }
+        }
+        return value
+    }
+
+    private static func sanitize(_ name: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let cleaned = name.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let result = String(cleaned.prefix(80))
+        return result.isEmpty ? "site" : result
+    }
+
+    private static func sha256Hex(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func jsonData(_ dict: [String: Any]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{}".utf8)
+    }
+}

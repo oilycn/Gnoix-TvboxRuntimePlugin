@@ -2,9 +2,27 @@ name: Build Apple Runtime (iOS)
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '构建完成后发布/更新 GitHub Release'
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release 标签名（仅 publish_release=true 时生效，留空则自动使用 runtime-<commit>）'
+        required: false
+        type: string
+        default: ''
   push:
     tags:
       - 'runtime-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apple-runtime-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   TVBOX_SILICON_REPO: https://github.com/jo32/tvbox-silicon.git
@@ -38,6 +56,20 @@ jobs:
           cd tvbox-silicon
           git checkout "$TVBOX_SILICON_COMMIT"
 
+      - name: Cache tools and downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            tvbox-silicon/build/tools/apache-maven-3.9.9
+            tvbox-silicon/build/tools/sardine-android-0.9.aar
+            ~/.m2/repository
+            tvbox-silicon/build/apple-runtime/boot-jdk
+            tvbox-silicon/build/apple-runtime/mobile-support.zip
+            tvbox-silicon/build/apple-runtime/support
+          key: tvbox-tools-${{ runner.os }}-${{ env.TVBOX_SILICON_COMMIT }}
+          restore-keys: |
+            tvbox-tools-${{ runner.os }}-
+
       - name: Prepare Maven
         run: |
           mkdir -p tvbox-silicon/build/tools
@@ -49,28 +81,18 @@ jobs:
           fi
           echo "MAVEN_BIN=$MAVEN_DIR/bin/mvn" >> "$GITHUB_ENV"
 
-      - name: Cache Apple runtime build
+      - name: Cache compact OpenJDK & static core outputs
         uses: actions/cache@v4
         with:
           path: |
-            tvbox-silicon/build/apple-runtime/boot-jdk
-            tvbox-silicon/build/apple-runtime/openjdk-mobile/build
-            tvbox-silicon/build/apple-runtime/libffi-ios-3.4.8
-            tvbox-silicon/build/apple-runtime/unicorn-tci
-            tvbox-silicon/build/apple-runtime/unicorn-tci-ios
-            tvbox-silicon/build/apple-runtime/capstone
-            tvbox-silicon/build/apple-runtime/capstone-ios
-            tvbox-silicon/build/apple-runtime/keystone
-            tvbox-silicon/build/apple-runtime/keystone-ios
-            tvbox-silicon/build/apple-runtime/jna
-            tvbox-silicon/build/apple-runtime/jna-headers
-            tvbox-silicon/build/apple-runtime/jna-classes
-            tvbox-silicon/build/apple-runtime/native-ios
-            tvbox-silicon/build/apple-runtime/jlink-ios
-            tvbox-silicon/build/apple-runtime/macosx-host
-            tvbox-silicon/build/JavaHost
-            tvbox-silicon/build/tools/sardine-android-0.9.aar
-          key: apple-runtime-ios-${{ runner.os }}-${{ env.TVBOX_SILICON_COMMIT }}
+            tvbox-silicon/build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/images/static-libs
+            tvbox-silicon/build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/jdk/modules
+            tvbox-silicon/build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/spec.gmk
+            tvbox-silicon/build/apple-runtime/openjdk-mobile/build/macosx-host/images/jdk
+            tvbox-silicon/build/apple-runtime/libffi-ios-3.4.8/install
+            tvbox-silicon/build/apple-runtime/unicorn-tci-ios/libunicorn.a
+            tvbox-silicon/build/apple-runtime/unicorn-tci/unicorn-engine-sys-tci/include
+          key: tvbox-apple-runtime-ios-v2-${{ runner.os }}-${{ env.TVBOX_SILICON_COMMIT }}
 
       - name: Build JavaHost
         run: |
@@ -82,6 +104,14 @@ jobs:
           JOBS: 4
         run: |
           cd tvbox-silicon
+          JDK_OUT="build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release"
+          if [ -f "$JDK_OUT/images/static-libs/lib/zero/libjvm.a" ] \
+            && [ -f "$JDK_OUT/images/static-libs/lib/libmanagement.a" ] \
+            && [ -d "$JDK_OUT/jdk/modules/java.base" ] \
+            && [ -f "$JDK_OUT/spec.gmk" ]; then
+            echo "命中紧凑 OpenJDK Zero 缓存，跳过重编"
+            exit 0
+          fi
           ./Scripts/build-apple-jvm.sh ios
 
       - name: Package Apple runtime
@@ -89,17 +119,69 @@ jobs:
           JOBS: 4
         run: |
           cd tvbox-silicon
+          # 如果缓存已包含 host JDK 但缺少 openjdk-mobile 源码树（仅跑 jlink 阶段），直接指定 APPLE_RUNTIME_HOST_JDK。
+          HOST_JDK="$PWD/build/apple-runtime/openjdk-mobile/build/macosx-host/images/jdk"
+          if [ -x "$HOST_JDK/bin/jlink" ] && [ -x "$HOST_JDK/bin/jmod" ]; then
+            export APPLE_RUNTIME_HOST_JDK="$HOST_JDK"
+          fi
           ./Scripts/package-apple-runtime.sh ios
 
-      - name: Show runtime artifact size
+      - name: Archive runtime & generate SHA256SUMS
         run: |
-          du -sh tvbox-silicon/build/AppleRuntime/iphoneos
-          find tvbox-silicon/build/AppleRuntime/iphoneos -maxdepth 3 -type f -exec ls -lh {} \;
+          rm -rf dist
+          mkdir -p dist
+          RUNTIME_DIR="tvbox-silicon/build/AppleRuntime/iphoneos"
+          du -sh "$RUNTIME_DIR"
+          find "$RUNTIME_DIR" -maxdepth 3 -type f -exec ls -lh {} \;
+          tar -C tvbox-silicon/build/AppleRuntime -czf dist/AppleRuntime-ios.tar.gz iphoneos
+          (cd dist && shasum -a 256 AppleRuntime-ios.tar.gz > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
 
       - name: Upload Apple runtime artifact
         uses: actions/upload-artifact@v4
         with:
           name: AppleRuntime-ios
-          path: tvbox-silicon/build/AppleRuntime/iphoneos
+          path: |
+            dist/AppleRuntime-ios.tar.gz
+            dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
+
+      - name: Resolve release metadata
+        if: startsWith(github.ref, 'refs/tags/runtime-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        id: release_meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/runtime-v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            SHORT_SHA="$(echo "$TVBOX_SILICON_COMMIT" | cut -c1-12)"
+            TAG="runtime-${SHORT_SHA}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "AppleRuntime (iOS device, arm64, iOS 17.0+) 预构建产物。"
+            echo ""
+            echo "- 上游仓库：\`${TVBOX_SILICON_REPO}\`"
+            echo "- 固定提交：\`${TVBOX_SILICON_COMMIT}\`"
+            echo "- 包含内容：\`libTVAppleRuntime.a\`、\`include/jni*.h\`、\`Resources/lib\`、\`Resources/JavaHost\`、\`runtime-version\`"
+            echo "- 校验文件：\`SHA256SUMS\`"
+            echo ""
+            echo "下载并校验后，可使用 \`./scripts/fetch_runtime.sh --tag ${TAG}\` 导入插件工程。"
+          } > dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/runtime-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: "AppleRuntime iOS (${{ steps.release_meta.outputs.tag }})"
+          body_path: dist/RELEASE_NOTES.md
+          files: |
+            dist/AppleRuntime-ios.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: false
+          make_latest: "false"

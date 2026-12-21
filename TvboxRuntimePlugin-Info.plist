@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh-Hans</string>
+	<key>CFBundleExecutable</key>
+	<string>TvboxRuntimePlugin</string>
+	<key>CFBundleIdentifier</key>
+	<string>cn.oily.gnoix.plugin.tvbox-runtime</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>TvboxRuntimePlugin</string>
+	<key>CFBundlePackageType</key>
+	<string>FMWK</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>MinimumOSVersion</key>
+	<string>17.0</string>
+	<key>GnoixPluginID</key>
+	<string>tvbox-runtime</string>
+	<key>GnoixPluginName</key>
+	<string>TVBox 本地运行时</string>
+	<key>GnoixPluginEntryClass</key>
+	<string>GnoixTvboxRuntimePlugin</string>
+	<key>GnoixPluginAPIVersion</key>
+	<integer>1</integer>
+	<key>GnoixPluginMinIOSVersion</key>
+	<string>17.0</string>
+	<key>GnoixPluginAuthor</key>
+	<string>oilycn</string>
+	<key>GnoixPluginDescription</key>
+	<string>在 iOS 17+ 本机运行 TVBox JAR/DEX 爬虫源（OpenJDK Zero + unidbg/Unicorn），对外暴露 127.0.0.1 兼容桥接接口。</string>
+	<key>GnoixPluginUpdateURL</key>
+	<string>https://api.github.com/repos/oilycn/Gnoix-TvboxRuntimePlugin/releases/latest</string>
+</dict>
+</plist>
