@@ -33,6 +33,7 @@ public struct TvboxRuntimeSettingsView: View {
     @State private var javaLogText = ""
     @State private var exportedLogURL: URL?
     @State private var showClearConfirm = false
+    @State private var autoPrewarmEnabled: Bool = TvboxEmbeddedHost.shared.autoPrewarmEnabled
 
     public init() {}
 
@@ -166,6 +167,7 @@ public struct TvboxRuntimeSettingsView: View {
             )
             statusRow(title: "堆内存上限", value: "\(snapshot.heapLimitMB) MB")
             statusRow(title: "并发上限", value: "\(snapshot.maxConcurrency)")
+            statusRow(title: "插件版本", value: TvboxEmbeddedHost.serviceVersion)
             statusRow(title: "运行时版本", value: snapshot.runtimeVersion)
             statusRow(
                 title: "请求统计",
@@ -235,6 +237,22 @@ public struct TvboxRuntimeSettingsView: View {
 
     private var actionsSection: some View {
         Section {
+            Toggle("启动时后台预热 JVM", isOn: $autoPrewarmEnabled)
+                .onChange(of: autoPrewarmEnabled) { _, newValue in
+                    TvboxEmbeddedHost.shared.autoPrewarmEnabled = newValue
+                    if newValue {
+                        if !TvboxEmbeddedHost.shared.jvmStarted && !TvboxEmbeddedHost.shared.jvmFailed {
+                            TvboxEmbeddedHost.shared.prewarmJVMAsync(delay: 0.2)
+                            statusBanner = "已开启后台预热，正在提前启动 JVM"
+                        } else {
+                            statusBanner = "已开启启动时后台预热 JVM"
+                        }
+                    } else {
+                        statusBanner = "已关闭启动时后台预热，改为按需懒加载"
+                    }
+                    refresh()
+                }
+
             Button {
                 TvboxEmbeddedHost.shared.trimIfStarted()
                 statusBanner = snapshot.jvmStarted ? "已投递内存回收指令（trim）" : "JVM 尚未启动，无需回收"
@@ -278,7 +296,7 @@ public struct TvboxRuntimeSettingsView: View {
 
     private var footerSection: some View {
         Section {
-            Text("本插件按 GPL-3.0 独立开源，仅绑定本机回环地址 127.0.0.1，不会触发局域网权限弹窗。首次调用 JAR 源时才会懒加载 OpenJDK Zero 运行时。")
+            Text("本插件按 GPL-3.0 独立开源，仅绑定本机回环地址 127.0.0.1，不会触发局域网权限弹窗。默认在后台静默预热 OpenJDK Zero 与本地已缓存 JAR 的热点类；关闭开关后则仅在首次调用 JAR 源时按需启动。")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }

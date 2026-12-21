@@ -19,7 +19,7 @@ private final class TvboxRuntimeModule: GnoixModule {
         title: "TVBox 运行时",
         iconSystemName: "cpu",
         order: 990,
-        version: "1.0.3"
+        version: TvboxEmbeddedHost.serviceVersion
     )
 
     static let capabilities: Set<GnoixCapability> = []
@@ -93,20 +93,14 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
         )
 
         installLifecycleObservers()
+        TvboxEmbeddedHost.shared.prewarmJVMAsync(delay: 1.5)
     }
 
     private static func installLifecycleObservers() {
         guard !observersInstalled else { return }
         observersInstalled = true
 
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: nil
-        ) { _ in
-            TvboxEmbeddedHost.shared.trimIfStarted()
-        }
-
+        // 仅在收到系统内存告警时触发 trim，避免短暂退后台即清空已热态初始化的爬虫运行时。
         NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,

@@ -14,6 +14,9 @@ import Foundation
 @_silgen_name("TVAppleRuntimeRequest")
 private func nativeRuntimeRequest(_ resourcePath: UnsafePointer<CChar>, _ requestJSON: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("TVAppleRuntimeEnsureStarted")
+private func nativeRuntimeEnsureStarted(_ resourcePath: UnsafePointer<CChar>) -> Bool
+
 @_silgen_name("TVAppleRuntimeTrimIfStarted")
 private func nativeRuntimeTrimIfStarted(_ resourcePath: UnsafePointer<CChar>)
 
@@ -128,7 +131,28 @@ private final class TvboxLargeStackRunner {
 
 public final class TvboxEmbeddedHost: @unchecked Sendable {
     public static let shared = TvboxEmbeddedHost()
-    public static let serviceVersion = "1.0.0"
+    public static let serviceVersion: String = {
+        if let version = Bundle(for: TvboxEmbeddedHost.self).infoDictionary?["CFBundleShortVersionString"] as? String {
+            let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return "1.0.4"
+    }()
+
+    private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
+
+    /// 启动插件后是否在后台静默预热 OpenJDK Zero 与本地已缓存 JAR 的热点类（默认开启）。
+    public var autoPrewarmEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Self.autoPrewarmDefaultsKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: Self.autoPrewarmDefaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.autoPrewarmDefaultsKey)
+        }
+    }
 
     /// iOS 内存紧张，默认并发上限设为 3（可通过 UserDefaults 覆盖，范围 1...5）。
     public let maxConcurrency: Int = {
@@ -154,6 +178,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     private var lastMetricsSave: TimeInterval = 0
     private var lastSourceSave: TimeInterval = 0
     private var isWarming = false
+    private var isPrewarming = false
 
     private struct CachedEntry {
         let expiresAt: TimeInterval
@@ -480,7 +505,9 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
                 queueStats.waiting += 1
                 stateLock.unlock()
 
-                let result = waiter.semaphore.wait(timeout: .now() + 20)
+                let api = (query["api"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let waitTimeout = effectiveTimeout(for: query, api: api)
+                let result = waiter.semaphore.wait(timeout: .now() + waitTimeout)
 
                 stateLock.lock()
                 queueStats.waiting = max(0, queueStats.waiting - 1)
@@ -588,6 +615,164 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     // MARK: - 后台预热
 
+    /// 延迟在后台大栈线程静默拉起 JVM，并对本地已缓存 JAR 执行 ConvertAhead 预转译（绝不发起网络下载）。
+    public func prewarmJVMAsync(delay: TimeInterval = 1.5) {
+        guard isAvailable, !jvmFailed, autoPrewarmEnabled else { return }
+
+        warmLock.lock()
+        if isPrewarming {
+            warmLock.unlock()
+            return
+        }
+        isPrewarming = true
+        warmLock.unlock()
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, delay)) { [weak self] in
+            guard let self else { return }
+            guard self.isAvailable, !self.jvmFailed, self.autoPrewarmEnabled else {
+                self.warmLock.lock()
+                self.isPrewarming = false
+                self.warmLock.unlock()
+                return
+            }
+
+            TvboxLargeStackRunner.runAsync(name: "tvbox-prewarm") { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.warmLock.lock()
+                    self.isPrewarming = false
+                    self.warmLock.unlock()
+                }
+                guard self.isAvailable, !self.jvmFailed else { return }
+
+                if !self.jvmStarted {
+                    self.log("🔥 后台预热：正在提前启动本机 OpenJDK Zero 运行时")
+                    let ok = self.resourcePath.withCString { nativeRuntimeEnsureStarted($0) }
+                    if !ok {
+                        self.log("⚠️ 后台预热：JVM 启动未成功")
+                        return
+                    }
+                }
+
+                guard self.isQueueIdle() else { return }
+                self.runConvertAheadForCachedSources()
+            }
+        }
+    }
+
+    private func isQueueIdle() -> Bool {
+        stateLock.lock()
+        let idle = queueStats.active == 0 && queueStats.waiting == 0
+        stateLock.unlock()
+        return idle
+    }
+
+    private func runConvertAheadForCachedSources() {
+        guard let data = try? Data(contentsOf: sourcesFile),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] else {
+            return
+        }
+
+        // 仅聚合本地已缓存 JAR 的 spider 类名，不发起任何网络下载。
+        var jarOrder: [String] = []
+        var jarToURL: [String: URL] = [:]
+        var jarToSpiders: [String: [String]] = [:]
+
+        for entry in dict.values {
+            let rawSpider = (entry["spider"] ?? entry["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let api = (entry["api"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawSpider.isEmpty, api.hasPrefix("csp_") else { continue }
+            guard let jarURL = existingCachedJarURL(raw: rawSpider) else { continue }
+
+            let fileName = jarURL.lastPathComponent
+            if jarToURL[fileName] == nil {
+                jarOrder.append(fileName)
+                jarToURL[fileName] = jarURL
+                jarToSpiders[fileName] = []
+            }
+            let spiderName = String(api.dropFirst(4))
+            if !spiderName.isEmpty, !(jarToSpiders[fileName]?.contains(spiderName) ?? false) {
+                jarToSpiders[fileName]?.append(spiderName)
+            }
+        }
+
+        let targets = Array(jarOrder.suffix(2))
+        let fm = FileManager.default
+        let resources = resourcePath
+
+        for fileName in targets {
+            guard isQueueIdle(), let jarURL = jarToURL[fileName] else { return }
+            let spiders = jarToSpiders[fileName] ?? []
+            let jarHash = Self.sha256Hex(jarURL.lastPathComponent)
+            let conversionDir = runtimesDir
+                .appendingPathComponent(jarHash, isDirectory: true)
+                .appendingPathComponent("converted", isDirectory: true)
+            try? fm.createDirectory(at: conversionDir, withIntermediateDirectories: true)
+
+            var from = 0
+            var totalConverted = 0
+            var totalReused = 0
+            var batches = 0
+            let maxBatches = 30
+
+            while batches < maxBatches {
+                guard isQueueIdle() else {
+                    if totalConverted > 0 {
+                        log("🔥 后台预转译让出：\(fileName) 已转换 \(totalConverted) 个类，复用 \(totalReused) 个")
+                    }
+                    return
+                }
+                batches += 1
+
+                let payload: [String: Any] = [
+                    "command": "convertAhead",
+                    "jar": jarURL.path,
+                    "conversionCache": conversionDir.path,
+                    "spiders": spiders,
+                    "from": from,
+                    "batch": 10,
+                    "limit": 300
+                ]
+                guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
+                      let payloadJSON = String(data: payloadData, encoding: .utf8) else {
+                    break
+                }
+
+                let rawResponse: String? = resources.withCString { resPtr in
+                    payloadJSON.withCString { cmdPtr in
+                        guard let outPtr = nativeRuntimeRequest(resPtr, cmdPtr) else { return nil }
+                        defer { free(outPtr) }
+                        return String(cString: outPtr)
+                    }
+                }
+                guard let rawResponse,
+                      let respData = rawResponse.data(using: .utf8),
+                      let envelope = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                      let result = envelope["result"] as? [String: Any] else {
+                    break
+                }
+
+                let converted = (result["converted"] as? NSNumber)?.intValue ?? 0
+                let reused = (result["reused"] as? NSNumber)?.intValue ?? 0
+                let next = (result["next"] as? NSNumber)?.intValue ?? from
+                let done = (result["done"] as? Bool) ?? false
+                let stopped = (result["stopped"] as? String) ?? ""
+
+                totalConverted += converted
+                totalReused += reused
+
+                if done || !stopped.isEmpty || next <= from {
+                    break
+                }
+                from = next
+            }
+
+            if totalConverted > 0 {
+                log("🔥 后台预转译完成：\(fileName) 新增转换 \(totalConverted) 个类，复用 \(totalReused) 个")
+            }
+        }
+    }
+
     @discardableResult
     public func warmAsync() -> Bool {
         warmLock.lock()
@@ -628,8 +813,9 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             searchQuery["pg"] = "1"
             let (status, _) = executeSpiderRequest(query: searchQuery, publicBase: "", token: "")
             if (200..<300).contains(status), let api = entry["api"]?.trimmingCharacters(in: .whitespacesAndNewlines), !api.isEmpty {
+                let tKey = Self.timeoutKey(api: api, query: entry)
                 stateLock.lock()
-                loadedAPIs.insert(api)
+                loadedAPIs.insert(tKey)
                 stateLock.unlock()
             }
         }
@@ -716,11 +902,12 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             return (502, Self.jsonData(["error": msg.isEmpty ? "插件请求失败" : msg]))
         }
 
+        let tKey = Self.timeoutKey(api: api, query: query)
         stateLock.lock()
-        loadedAPIs.insert(api)
+        loadedAPIs.insert(tKey)
         if let wd = query["wd"], !wd.isEmpty {
-            let prev = apiLatencyEMA[api] ?? 0
-            apiLatencyEMA[api] = prev <= 0 ? elapsed : prev * 0.7 + elapsed * 0.3
+            let prev = apiLatencyEMA[tKey] ?? 0
+            apiLatencyEMA[tKey] = prev <= 0 ? elapsed : prev * 0.7 + elapsed * 0.3
         }
         stateLock.unlock()
 
@@ -787,17 +974,23 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return response
     }
 
+    private static func timeoutKey(api: String, query: [String: String]) -> String {
+        let key = (query["key"] ?? query["siteKey"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(api)|\(key)"
+    }
+
     private func effectiveTimeout(for query: [String: String], api: String) -> TimeInterval {
         if let wd = query["wd"], !wd.isEmpty {
+            let tKey = Self.timeoutKey(api: api, query: query)
             stateLock.lock()
-            let cold = !loadedAPIs.contains(api)
-            let average = apiLatencyEMA[api] ?? 0
+            let cold = !loadedAPIs.contains(tKey)
+            let average = apiLatencyEMA[tKey] ?? 0
             stateLock.unlock()
             if cold || average <= 0 {
                 // iOS Zero 为解释执行且无 JIT，冷启动搜索含首次 JVM 启动与 dex2jar 转换，放宽至 60s。
                 return 60
             }
-            return max(12, min(35, average * 3))
+            return max(25, min(45, average * 3))
         }
         return 150
     }
@@ -805,7 +998,8 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     private func buildInputPayload(query: [String: String], api: String, jarPath: URL, requestID: String, deadline: Int) -> [String: Any] {
         let key = (query["key"] ?? query["siteKey"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let ext = query["ext"] ?? ""
-        let jarHash = Self.sha256Hex(jarPath.path)
+        // 使用 JAR 文件名而非绝对路径做哈希，避免 iOS 覆盖安装导致容器 UUID 变更时转译缓存失效。
+        let jarHash = Self.sha256Hex(jarPath.lastPathComponent)
         let sessionKey = "\(key)|\(api)|\(String(ext.prefix(200)))"
         let sessionID = String(Self.sha256Hex(sessionKey).prefix(32))
 
@@ -854,6 +1048,24 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     // MARK: - JAR 下载与 MD5 缓存
 
+    private func existingCachedJarURL(raw: String) -> URL? {
+        guard !raw.isEmpty else { return nil }
+        let parts = raw.components(separatedBy: ";md5;")
+        let urlString = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest: String = parts.count > 1
+            ? parts[1].components(separatedBy: ";")[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            : ""
+        guard !urlString.isEmpty else { return nil }
+        let urlKey = String(Self.sha256Hex(urlString).prefix(16))
+        let fileName = digest.isEmpty ? "\(urlKey).jar" : "\(urlKey)-\(String(digest.prefix(12))).jar"
+        let target = jarsDir.appendingPathComponent(fileName)
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: target.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0 {
+            return target
+        }
+        return nil
+    }
+
     private func resolveJar(raw: String) throws -> URL {
         guard !raw.isEmpty else {
             throw NSError(domain: "TvboxRuntime", code: 1, userInfo: [NSLocalizedDescriptionKey: "请求缺少 spider/jar 地址"])
@@ -881,7 +1093,8 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         if !digest.isEmpty, let existing = try? fm.contentsOfDirectory(at: jarsDir, includingPropertiesForKeys: nil) {
             for item in existing {
                 let name = item.lastPathComponent
-                if name.hasPrefix("\(urlKey)-") && item != target {
+                // iOS 上 contentsOfDirectory 返回 /private/var/... 而 target 可能是 /var/...，必须按文件名比较以免误删缓存。
+                if name.hasPrefix("\(urlKey)-") && name != fileName {
                     try? fm.removeItem(at: item)
                 }
             }
@@ -892,8 +1105,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         }
 
         if let attrs = try? fm.attributesOfItem(atPath: target.path),
-           let size = attrs[.size] as? Int64, size > 0 {
-            log("📦 JAR 命中缓存：\(target.lastPathComponent) (\(size) bytes)")
+           let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0 {
             return target
         }
 

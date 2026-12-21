@@ -418,6 +418,192 @@ void TVAppleRuntimeAppendLog(const char *message) {
     }
 }
 
+#if !defined(TVBOX_RUNTIME_STUB_NATIVE) || !TVBOX_RUNTIME_STUB_NATIVE
+// 须在持有 startLock 时调用；若本次完成了 JNI_CreateJavaVM，则通过 outEnv 返回已 attach 到当前线程的 JNIEnv*。
+static char *ensureRuntimeLocked(const char *resourcePath, JNIEnv **outEnv) {
+    if (outEnv) *outEnv = NULL;
+    if (runtimeVM) {
+        return NULL;
+    }
+
+    NSString *root = @(resourcePath);
+    NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (!cache || cache.length == 0) cache = NSTemporaryDirectory();
+
+    runtimeLog(@"正在启动本机 OpenJDK Zero 运行时（资源目录：%@）", root);
+
+    NSString *host = [root stringByAppendingPathComponent:@"JavaHost"];
+    NSString *bindingsJar = [host stringByAppendingPathComponent:@"apple-bindings.jar"];
+    NSString *hostJar = [host stringByAppendingPathComponent:@"host.jar"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:bindingsJar] || ![fm fileExistsAtPath:hostJar]) {
+        pthread_mutex_lock(&stateLock);
+        failed = YES;
+        pthread_mutex_unlock(&stateLock);
+        runtimeLog(@"缺少 JavaHost 资源文件：%@ 或 %@", bindingsJar, hostJar);
+        return failure("插件缺少 JavaHost 核心资源文件");
+    }
+
+    NSString *classpath = [NSString stringWithFormat:@"%@:%@", bindingsJar, hostJar];
+    NSArray<NSString *> *libFiles = [[fm contentsOfDirectoryAtPath:[host stringByAppendingPathComponent:@"lib"] error:NULL]
+                                     sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *file in libFiles) {
+        if ([file.pathExtension isEqualToString:@"jar"]) {
+            classpath = [classpath stringByAppendingFormat:@":%@/lib/%@", host, file];
+        }
+    }
+
+    unsigned long long wanted = heapLimit();
+    unsigned long long megabytes = fittedHeap(wanted);
+    runtimeLog(@"探测 Java 堆上限：%llu MB（期望 %llu MB）", megabytes, wanted);
+    if (megabytes == 0) {
+        pthread_mutex_lock(&stateLock);
+        failed = YES;
+        pthread_mutex_unlock(&stateLock);
+        runtimeLog(@"没有足够的连续虚拟地址空间用于启动 JVM 堆");
+        return failure("可用连续内存不足，无法启动本机 JVM 运行时");
+    }
+    pthread_mutex_lock(&stateLock);
+    activeHeapLimitMB = megabytes;
+    pthread_mutex_unlock(&stateLock);
+
+    NSString *heap = [NSString stringWithFormat:@"-Xmx%llum", megabytes];
+    NSString *metaspace = [NSString stringWithFormat:@"-XX:MaxMetaspaceSize=%um", megabytes >= 512 ? 320u : 256u];
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    NSString *errorFile = [cache stringByAppendingPathComponent:[NSString stringWithFormat:@"tvbox-embedded-jvm-fatal-%@_%@-%%p.log",
+                                                                 info[@"CFBundleShortVersionString"] ?: @"0",
+                                                                 info[@"CFBundleVersion"] ?: @"0"]];
+
+    NSArray<NSString *> *arguments = @[
+        heap,
+        @"-Xms32m",
+        [@"-XX:ErrorFile=" stringByAppendingString:errorFile],
+        @"-XX:+DisplayVMOutputToStderr",
+        @"-XX:-CreateCoredumpOnCrash",
+        @"-Xss2m",
+        @"-XX:CompressedClassSpaceSize=128m",
+        metaspace,
+        @"-XX:+UseSerialGC",
+        @"-XX:MinHeapFreeRatio=10",
+        @"-XX:MaxHeapFreeRatio=30",
+        @"-XX:-ShrinkHeapInSteps",
+        @"-XX:+DisableAttachMechanism",
+        @"-Xrs",
+        @"--add-opens=java.base/java.lang=ALL-UNNAMED",
+        @"--add-opens=java.base/sun.net.www.protocol.jar=ALL-UNNAMED",
+        @"--enable-native-access=ALL-UNNAMED",
+        @"-Dorg.slf4j.simpleLogger.defaultLogLevel=error",
+        @"-Dstderr.encoding=UTF-8",
+        [@"-Duser.timezone=" stringByAppendingString:NSTimeZone.localTimeZone.name],
+        [@"-Djava.home=" stringByAppendingString:[root stringByAppendingPathComponent:@"lib"]],
+        [@"-Djava.class.path=" stringByAppendingString:classpath],
+        [@"-Djava.io.tmpdir=" stringByAppendingString:NSTemporaryDirectory()]
+    ];
+
+    NSUInteger argCount = arguments.count;
+    JavaVMOption *options = calloc(argCount + 2, sizeof(JavaVMOption));
+    if (!options) {
+        pthread_mutex_lock(&stateLock);
+        failed = YES;
+        pthread_mutex_unlock(&stateLock);
+        return failure("内存不足，无法初始化 JVM 参数");
+    }
+    for (NSUInteger i = 0; i < argCount; i++) {
+        options[i].optionString = (char *)arguments[i].UTF8String;
+        options[i].extraInfo = NULL;
+    }
+    options[argCount] = (JavaVMOption){.optionString = "abort", .extraInfo = (void *)abortHook};
+    options[argCount + 1] = (JavaVMOption){.optionString = "exit", .extraInfo = (void *)exitHook};
+
+    JavaVMInitArgs init = {
+        .version = JNI_VERSION_1_8,
+        .nOptions = (jint)(argCount + 2),
+        .options = options,
+        .ignoreUnrecognized = JNI_FALSE
+    };
+
+    struct sigaction beforeVM[faultSignalCount];
+    for (int i = 0; i < faultSignalCount; i++) {
+        sigaction(faultSignals[i], NULL, &beforeVM[i]);
+    }
+
+    JNIEnv *env = NULL;
+    jint status = JNI_CreateJavaVM(&runtimeVM, (void **)&env, &init);
+    free(options);
+
+    if (status != JNI_OK || !runtimeVM) {
+        runtimeVM = NULL;
+        pthread_mutex_lock(&stateLock);
+        failed = YES;
+        pthread_mutex_unlock(&stateLock);
+        runtimeLog(@"JNI_CreateJavaVM 失败，状态码：%d", (int)status);
+        return failure("启动本机 JVM 运行时失败（JNI_CreateJavaVM）");
+    }
+
+    leaveFaultsToTheSystem(beforeVM);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGXFSZ, SIG_IGN);
+    redirectJavaStreamsToFile(env);
+
+    jclass local = (*env)->FindClass(env, "tvbox/runtime/AppleBootstrap");
+    if (local) {
+        bootstrap = (*env)->NewGlobalRef(env, local);
+        (*env)->DeleteLocalRef(env, local);
+    }
+    if (bootstrap) {
+        requestMethod = (*env)->GetStaticMethodID(env, bootstrap, "request", "(Ljava/lang/String;)Ljava/lang/String;");
+    }
+    if (!bootstrap || !requestMethod || (*env)->ExceptionCheck(env)) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionDescribe(env);
+            (*env)->ExceptionClear(env);
+        }
+        pthread_mutex_lock(&stateLock);
+        failed = YES;
+        pthread_mutex_unlock(&stateLock);
+        runtimeLog(@"找不到 tvbox/runtime/AppleBootstrap.request 方法");
+        return failure("初始化 AppleBootstrap 入口失败");
+    }
+
+    pthread_mutex_lock(&stateLock);
+    runtimeStarted = YES;
+    pthread_mutex_unlock(&stateLock);
+    watchMemoryPressure(resourcePath);
+    runtimeLog(@"本机 OpenJDK Zero 运行时启动成功（-Xmx%lluM）", megabytes);
+    if (outEnv) *outEnv = env;
+    return NULL;
+}
+#endif
+
+bool TVAppleRuntimeEnsureStarted(const char *resourcePath) {
+    @autoreleasepool {
+        if (!resourcePath) return false;
+#if defined(TVBOX_RUNTIME_STUB_NATIVE) && TVBOX_RUNTIME_STUB_NATIVE
+        (void)resourcePath;
+        return false;
+#else
+        if (TVAppleRuntimeHasFailed()) return false;
+        if (TVAppleRuntimeIsStarted()) return true;
+
+        JNIEnv *env = NULL;
+        pthread_mutex_lock(&startLock);
+        char *err = ensureRuntimeLocked(resourcePath, &env);
+        JavaVM *vm = runtimeVM;
+        pthread_mutex_unlock(&startLock);
+
+        if (err) {
+            free(err);
+            return false;
+        }
+        // JNI_CreateJavaVM 会将当前线程自动 attach 到 JVM；预启动线程返回前须 detach，避免残留线程表项。
+        if (env && vm) {
+            (*vm)->DetachCurrentThread(vm);
+        }
+        return TVAppleRuntimeIsStarted();
+#endif
+    }
+}
+
 void TVAppleRuntimeTrimIfStarted(const char *resourcePath) {
     if (!resourcePath) return;
     if (!TVAppleRuntimeIsStarted() || TVAppleRuntimeHasFailed()) return;
@@ -453,157 +639,11 @@ char *TVAppleRuntimeRequest(const char *resourcePath, const char *requestJSON) {
         }
         JNIEnv *env = NULL;
         pthread_mutex_lock(&startLock);
-        if (!runtimeVM) {
-            NSString *root = @(resourcePath);
-            NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-            if (!cache || cache.length == 0) cache = NSTemporaryDirectory();
-
-            runtimeLog(@"正在启动本机 OpenJDK Zero 运行时（资源目录：%@）", root);
-
-            NSString *host = [root stringByAppendingPathComponent:@"JavaHost"];
-            NSString *bindingsJar = [host stringByAppendingPathComponent:@"apple-bindings.jar"];
-            NSString *hostJar = [host stringByAppendingPathComponent:@"host.jar"];
-            NSFileManager *fm = [NSFileManager defaultManager];
-            if (![fm fileExistsAtPath:bindingsJar] || ![fm fileExistsAtPath:hostJar]) {
-                pthread_mutex_lock(&stateLock);
-                failed = YES;
-                pthread_mutex_unlock(&stateLock);
-                pthread_mutex_unlock(&startLock);
-                runtimeLog(@"缺少 JavaHost 资源文件：%@ 或 %@", bindingsJar, hostJar);
-                return failure("插件缺少 JavaHost 核心资源文件");
-            }
-
-            NSString *classpath = [NSString stringWithFormat:@"%@:%@", bindingsJar, hostJar];
-            NSArray<NSString *> *libFiles = [[fm contentsOfDirectoryAtPath:[host stringByAppendingPathComponent:@"lib"] error:NULL]
-                                             sortedArrayUsingSelector:@selector(compare:)];
-            for (NSString *file in libFiles) {
-                if ([file.pathExtension isEqualToString:@"jar"]) {
-                    classpath = [classpath stringByAppendingFormat:@":%@/lib/%@", host, file];
-                }
-            }
-
-            unsigned long long wanted = heapLimit();
-            unsigned long long megabytes = fittedHeap(wanted);
-            runtimeLog(@"探测 Java 堆上限：%llu MB（期望 %llu MB）", megabytes, wanted);
-            if (megabytes == 0) {
-                pthread_mutex_lock(&stateLock);
-                failed = YES;
-                pthread_mutex_unlock(&stateLock);
-                pthread_mutex_unlock(&startLock);
-                runtimeLog(@"没有足够的连续虚拟地址空间用于启动 JVM 堆");
-                return failure("可用连续内存不足，无法启动本机 JVM 运行时");
-            }
-            pthread_mutex_lock(&stateLock);
-            activeHeapLimitMB = megabytes;
-            pthread_mutex_unlock(&stateLock);
-
-            NSString *heap = [NSString stringWithFormat:@"-Xmx%llum", megabytes];
-            NSString *metaspace = [NSString stringWithFormat:@"-XX:MaxMetaspaceSize=%um", megabytes >= 512 ? 320u : 256u];
-            NSDictionary *info = NSBundle.mainBundle.infoDictionary;
-            NSString *errorFile = [cache stringByAppendingPathComponent:[NSString stringWithFormat:@"tvbox-embedded-jvm-fatal-%@_%@-%%p.log",
-                                                                         info[@"CFBundleShortVersionString"] ?: @"0",
-                                                                         info[@"CFBundleVersion"] ?: @"0"]];
-
-            NSArray<NSString *> *arguments = @[
-                heap,
-                @"-Xms32m",
-                [@"-XX:ErrorFile=" stringByAppendingString:errorFile],
-                @"-XX:+DisplayVMOutputToStderr",
-                @"-XX:-CreateCoredumpOnCrash",
-                @"-Xss2m",
-                @"-XX:CompressedClassSpaceSize=128m",
-                metaspace,
-                @"-XX:+UseSerialGC",
-                @"-XX:MinHeapFreeRatio=10",
-                @"-XX:MaxHeapFreeRatio=30",
-                @"-XX:-ShrinkHeapInSteps",
-                @"-XX:+DisableAttachMechanism",
-                @"-Xrs",
-                @"--add-opens=java.base/java.lang=ALL-UNNAMED",
-                @"--add-opens=java.base/sun.net.www.protocol.jar=ALL-UNNAMED",
-                @"--enable-native-access=ALL-UNNAMED",
-                @"-Dorg.slf4j.simpleLogger.defaultLogLevel=error",
-                @"-Dstderr.encoding=UTF-8",
-                [@"-Duser.timezone=" stringByAppendingString:NSTimeZone.localTimeZone.name],
-                [@"-Djava.home=" stringByAppendingString:[root stringByAppendingPathComponent:@"lib"]],
-                [@"-Djava.class.path=" stringByAppendingString:classpath],
-                [@"-Djava.io.tmpdir=" stringByAppendingString:NSTemporaryDirectory()]
-            ];
-
-            NSUInteger argCount = arguments.count;
-            JavaVMOption *options = calloc(argCount + 2, sizeof(JavaVMOption));
-            if (!options) {
-                pthread_mutex_lock(&stateLock);
-                failed = YES;
-                pthread_mutex_unlock(&stateLock);
-                pthread_mutex_unlock(&startLock);
-                return failure("内存不足，无法初始化 JVM 参数");
-            }
-            for (NSUInteger i = 0; i < argCount; i++) {
-                options[i].optionString = (char *)arguments[i].UTF8String;
-                options[i].extraInfo = NULL;
-            }
-            options[argCount] = (JavaVMOption){.optionString = "abort", .extraInfo = (void *)abortHook};
-            options[argCount + 1] = (JavaVMOption){.optionString = "exit", .extraInfo = (void *)exitHook};
-
-            JavaVMInitArgs init = {
-                .version = JNI_VERSION_1_8,
-                .nOptions = (jint)(argCount + 2),
-                .options = options,
-                .ignoreUnrecognized = JNI_FALSE
-            };
-
-            struct sigaction beforeVM[faultSignalCount];
-            for (int i = 0; i < faultSignalCount; i++) {
-                sigaction(faultSignals[i], NULL, &beforeVM[i]);
-            }
-
-            jint status = JNI_CreateJavaVM(&runtimeVM, (void **)&env, &init);
-            free(options);
-
-            if (status != JNI_OK || !runtimeVM) {
-                runtimeVM = NULL;
-                pthread_mutex_lock(&stateLock);
-                failed = YES;
-                pthread_mutex_unlock(&stateLock);
-                pthread_mutex_unlock(&startLock);
-                runtimeLog(@"JNI_CreateJavaVM 失败，状态码：%d", (int)status);
-                return failure("启动本机 JVM 运行时失败（JNI_CreateJavaVM）");
-            }
-
-            leaveFaultsToTheSystem(beforeVM);
-            signal(SIGPIPE, SIG_IGN);
-            signal(SIGXFSZ, SIG_IGN);
-            redirectJavaStreamsToFile(env);
-
-            jclass local = (*env)->FindClass(env, "tvbox/runtime/AppleBootstrap");
-            if (local) {
-                bootstrap = (*env)->NewGlobalRef(env, local);
-                (*env)->DeleteLocalRef(env, local);
-            }
-            if (bootstrap) {
-                requestMethod = (*env)->GetStaticMethodID(env, bootstrap, "request", "(Ljava/lang/String;)Ljava/lang/String;");
-            }
-            if (!bootstrap || !requestMethod || (*env)->ExceptionCheck(env)) {
-                if ((*env)->ExceptionCheck(env)) {
-                    (*env)->ExceptionDescribe(env);
-                    (*env)->ExceptionClear(env);
-                }
-                pthread_mutex_lock(&stateLock);
-                failed = YES;
-                pthread_mutex_unlock(&stateLock);
-                pthread_mutex_unlock(&startLock);
-                runtimeLog(@"找不到 tvbox/runtime/AppleBootstrap.request 方法");
-                return failure("初始化 AppleBootstrap 入口失败");
-            }
-
-            pthread_mutex_lock(&stateLock);
-            runtimeStarted = YES;
-            pthread_mutex_unlock(&stateLock);
-            watchMemoryPressure(resourcePath);
-            runtimeLog(@"本机 OpenJDK Zero 运行时启动成功（-Xmx%lluM）", megabytes);
-        }
+        char *startError = ensureRuntimeLocked(resourcePath, &env);
         pthread_mutex_unlock(&startLock);
+        if (startError) {
+            return startError;
+        }
 
         if (!env && (*runtimeVM)->AttachCurrentThread(runtimeVM, (void **)&env, NULL) != JNI_OK) {
             return failure("无法将工作线程附加到 JVM");

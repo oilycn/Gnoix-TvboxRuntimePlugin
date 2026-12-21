@@ -19,6 +19,10 @@ extern "C" {
 /// 必须在 >= 8MB 栈的工作线程上调用，严禁在主线程或默认 512KB 栈的 GCD 线程直接调用。
 char *TVAppleRuntimeRequest(const char *resourcePath, const char *requestJSON);
 
+/// 若 JVM 尚未启动且未失败，则在当前线程完成 OpenJDK Zero 启动（必须在 >= 8MB 栈线程调用）。
+/// 返回 true 表示 JVM 已就绪，false 表示启动失败或桩模式不可用。
+bool TVAppleRuntimeEnsureStarted(const char *resourcePath);
+
 /// 若 JVM 已启动，则投递 {"command":"trim"} 释放空闲插件运行时与堆内存；未启动时什么也不做。
 void TVAppleRuntimeTrimIfStarted(const char *resourcePath);
 
