@@ -170,6 +170,11 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
             return
         }
 
+        if path == "/progress" && request.method == "GET" {
+            sendJSON(fd: fd, status: 200, object: host.progressPayload())
+            return
+        }
+
         if !isAuthorized(headers: request.headers, query: query) {
             sendJSON(fd: fd, status: 401, object: ["error": "unauthorized"])
             return

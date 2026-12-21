@@ -179,6 +179,11 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     private var lastSourceSave: TimeInterval = 0
     private var isWarming = false
     private var isPrewarming = false
+    private var convertedAheadJars: Set<String> = []
+    private var activePhase: String = "idle"
+    private var activeSourceKey: String = ""
+    private var activeSiteDirPath: String = ""
+    private var activeStartedAt: TimeInterval = 0
 
     private struct CachedEntry {
         let expiresAt: TimeInterval
@@ -343,6 +348,154 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         }
     }
 
+    /// 返回实时准备与运行进度（优先读取 host.jar 写入的 preparation-progress.json）。
+    public func progressPayload() -> [String: Any] {
+        guard isAvailable else {
+            return [
+                "active": false,
+                "stage": "unavailable",
+                "message": "本机运行时缺少核心资源",
+                "source": "",
+                "elapsed": 0,
+                "converted": 0,
+                "reused": 0,
+                "host": ""
+            ]
+        }
+        guard !jvmFailed else {
+            return [
+                "active": false,
+                "stage": "failed",
+                "message": "本机 JVM 启动失败，请重启 App",
+                "source": "",
+                "elapsed": 0,
+                "converted": 0,
+                "reused": 0,
+                "host": ""
+            ]
+        }
+
+        stateLock.lock()
+        let phase = activePhase
+        let sourceKey = activeSourceKey
+        let sitePath = activeSiteDirPath
+        let startedAt = activeStartedAt
+        let activeCount = queueStats.active
+        stateLock.unlock()
+
+        warmLock.lock()
+        let prewarming = isPrewarming
+        warmLock.unlock()
+
+        let started = jvmStarted
+        let elapsed = startedAt > 0 ? max(0, ((Date().timeIntervalSince1970 - startedAt) * 10).rounded() / 10) : 0
+
+        if phase == "downloading_jar" {
+            return [
+                "active": true,
+                "stage": "downloading_jar",
+                "message": "正在下载源插件包…",
+                "source": sourceKey,
+                "elapsed": elapsed,
+                "converted": 0,
+                "reused": 0,
+                "host": ""
+            ]
+        }
+
+        if !started && (phase != "idle" || prewarming) {
+            return [
+                "active": true,
+                "stage": "starting_jvm",
+                "message": "正在启动本机 Java 引擎（首次约 10~15 秒）…",
+                "source": sourceKey,
+                "elapsed": elapsed,
+                "converted": 0,
+                "reused": 0,
+                "host": ""
+            ]
+        }
+
+        if phase == "running" || activeCount > 0 {
+            let prep = readPreparationProgress(preferredSitePath: sitePath)
+            let stage = prep.stage
+            let message: String
+            switch stage {
+            case "preparing":
+                message = "正在初始化源壳与类索引…"
+            case "converting":
+                message = prep.converted > 0 ? "正在首次转译类文件（已转译 \(prep.converted) 个）…" : "正在首次转译类文件…"
+            case "reusing":
+                message = prep.reused > 0 ? "正在加载缓存类文件（已复用 \(prep.reused) 个）…" : "正在加载缓存类文件…"
+            case "loading":
+                message = !prep.host.isEmpty ? "正在请求 \(prep.host)…" : "正在请求站点数据…"
+            default:
+                message = "正在执行本机源请求…"
+            }
+            return [
+                "active": true,
+                "stage": stage.isEmpty ? "running" : stage,
+                "message": message,
+                "source": sourceKey,
+                "elapsed": elapsed,
+                "converted": prep.converted,
+                "reused": prep.reused,
+                "host": prep.host
+            ]
+        }
+
+        return [
+            "active": false,
+            "stage": "idle",
+            "message": started ? "本机运行时就绪" : "等待首次调用",
+            "source": "",
+            "elapsed": 0,
+            "converted": 0,
+            "reused": 0,
+            "host": ""
+        ]
+    }
+
+    private func readPreparationProgress(preferredSitePath: String) -> (stage: String, converted: Int, reused: Int, host: String) {
+        let fm = FileManager.default
+        let candidate: URL? = {
+            if !preferredSitePath.isEmpty {
+                let direct = URL(fileURLWithPath: preferredSitePath).appendingPathComponent("preparation-progress.json")
+                if fm.fileExists(atPath: direct.path) { return direct }
+            }
+            guard let items = try? fm.contentsOfDirectory(
+                at: sitesDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return nil }
+            let now = Date()
+            var bestURL: URL?
+            var bestDate: Date = .distantPast
+            for dir in items {
+                let file = dir.appendingPathComponent("preparation-progress.json")
+                guard let attrs = try? fm.attributesOfItem(atPath: file.path),
+                      let mtime = attrs[.modificationDate] as? Date,
+                      now.timeIntervalSince(mtime) < 120 else { continue }
+                if mtime > bestDate {
+                    bestDate = mtime
+                    bestURL = file
+                }
+            }
+            return bestURL
+        }()
+
+        guard let fileURL = candidate,
+              let data = try? Data(contentsOf: fileURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ("", 0, 0, "")
+        }
+        let stage = (obj["stage"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let converted = (obj["converted"] as? NSNumber)?.intValue ?? 0
+        let reused = (obj["reused"] as? NSNumber)?.intValue ?? 0
+        let host = (obj["host"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (stage, converted, reused, host)
+    }
+
     public func healthPayload() -> (status: Int, body: [String: Any]) {
         let available = isAvailable
         let failed = jvmFailed
@@ -374,6 +527,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             "java": ok,
             "javaStarted": started,
             "javaDetail": detail,
+            "progress": progressPayload(),
             "queue": [
                 "active": stats.active,
                 "waiting": stats.waiting,
@@ -697,79 +851,147 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         }
 
         let targets = Array(jarOrder.suffix(2))
-        let fm = FileManager.default
-        let resources = resourcePath
-
         for fileName in targets {
             guard isQueueIdle(), let jarURL = jarToURL[fileName] else { return }
             let spiders = jarToSpiders[fileName] ?? []
-            let jarHash = Self.sha256Hex(jarURL.lastPathComponent)
-            let conversionDir = runtimesDir
-                .appendingPathComponent(jarHash, isDirectory: true)
-                .appendingPathComponent("converted", isDirectory: true)
-            try? fm.createDirectory(at: conversionDir, withIntermediateDirectories: true)
+            runConvertAhead(jarURL: jarURL, spiders: spiders)
+        }
+    }
 
-            var from = 0
-            var totalConverted = 0
-            var totalReused = 0
-            var batches = 0
-            let maxBatches = 30
+    /// 请求成功后延迟在空闲时段自动预转译该 JAR 下常用源的热点类。
+    private func scheduleIdleConvertAhead(jarURL: URL, api: String) {
+        guard autoPrewarmEnabled, isAvailable, !jvmFailed else { return }
+        let fileName = jarURL.lastPathComponent
+        warmLock.lock()
+        let alreadyDone = convertedAheadJars.contains(fileName)
+        warmLock.unlock()
+        guard !alreadyDone else { return }
 
-            while batches < maxBatches {
-                guard isQueueIdle() else {
-                    if totalConverted > 0 {
-                        log("🔥 后台预转译让出：\(fileName) 已转换 \(totalConverted) 个类，复用 \(totalReused) 个")
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self, self.isQueueIdle(), self.autoPrewarmEnabled, !self.jvmFailed else { return }
+            self.warmLock.lock()
+            let skip = self.convertedAheadJars.contains(fileName) || self.isPrewarming
+            if !skip { self.isPrewarming = true }
+            self.warmLock.unlock()
+            guard !skip else { return }
+
+            TvboxLargeStackRunner.runAsync(name: "tvbox-idle-convert") { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.warmLock.lock()
+                    self.isPrewarming = false
+                    self.warmLock.unlock()
+                }
+                guard self.isQueueIdle(), self.jvmStarted else { return }
+                var spiders: [String] = []
+                if api.hasPrefix("csp_") {
+                    let s = String(api.dropFirst(4))
+                    if !s.isEmpty { spiders.append(s) }
+                }
+                if let data = try? Data(contentsOf: self.sourcesFile),
+                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] {
+                    for entry in dict.values {
+                        let rawSpider = (entry["spider"] ?? entry["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let entryAPI = (entry["api"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !rawSpider.isEmpty, entryAPI.hasPrefix("csp_"),
+                              let cached = self.existingCachedJarURL(raw: rawSpider),
+                              cached.lastPathComponent == fileName else { continue }
+                        let s = String(entryAPI.dropFirst(4))
+                        if !s.isEmpty && !spiders.contains(s) {
+                            spiders.append(s)
+                        }
                     }
-                    return
                 }
-                batches += 1
+                self.runConvertAhead(jarURL: jarURL, spiders: spiders)
+            }
+        }
+    }
 
-                let payload: [String: Any] = [
-                    "command": "convertAhead",
-                    "jar": jarURL.path,
-                    "conversionCache": conversionDir.path,
-                    "spiders": spiders,
-                    "from": from,
-                    "batch": 10,
-                    "limit": 300
-                ]
-                guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
-                      let payloadJSON = String(data: payloadData, encoding: .utf8) else {
-                    break
+    private func runConvertAhead(jarURL: URL, spiders: [String]) {
+        let fileName = jarURL.lastPathComponent
+        warmLock.lock()
+        let alreadyDone = convertedAheadJars.contains(fileName)
+        warmLock.unlock()
+        guard !alreadyDone else { return }
+
+        let fm = FileManager.default
+        let resources = resourcePath
+        let jarHash = Self.sha256Hex(fileName)
+        let conversionDir = runtimesDir
+            .appendingPathComponent(jarHash, isDirectory: true)
+            .appendingPathComponent("converted", isDirectory: true)
+        try? fm.createDirectory(at: conversionDir, withIntermediateDirectories: true)
+
+        var from = 0
+        var totalConverted = 0
+        var totalReused = 0
+        var batches = 0
+        var finishedAll = false
+        let maxBatches = 30
+
+        while batches < maxBatches {
+            guard isQueueIdle() else {
+                if totalConverted > 0 {
+                    log("🔥 后台预转译让出：\(fileName) 已转换 \(totalConverted) 个类，复用 \(totalReused) 个")
                 }
+                return
+            }
+            batches += 1
 
-                let rawResponse: String? = resources.withCString { resPtr in
-                    payloadJSON.withCString { cmdPtr in
-                        guard let outPtr = nativeRuntimeRequest(resPtr, cmdPtr) else { return nil }
-                        defer { free(outPtr) }
-                        return String(cString: outPtr)
-                    }
-                }
-                guard let rawResponse,
-                      let respData = rawResponse.data(using: .utf8),
-                      let envelope = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
-                      let result = envelope["result"] as? [String: Any] else {
-                    break
-                }
-
-                let converted = (result["converted"] as? NSNumber)?.intValue ?? 0
-                let reused = (result["reused"] as? NSNumber)?.intValue ?? 0
-                let next = (result["next"] as? NSNumber)?.intValue ?? from
-                let done = (result["done"] as? Bool) ?? false
-                let stopped = (result["stopped"] as? String) ?? ""
-
-                totalConverted += converted
-                totalReused += reused
-
-                if done || !stopped.isEmpty || next <= from {
-                    break
-                }
-                from = next
+            let payload: [String: Any] = [
+                "command": "convertAhead",
+                "jar": jarURL.path,
+                "conversionCache": conversionDir.path,
+                "spiders": spiders,
+                "from": from,
+                "batch": 10,
+                "limit": 300
+            ]
+            guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
+                  let payloadJSON = String(data: payloadData, encoding: .utf8) else {
+                break
             }
 
-            if totalConverted > 0 {
-                log("🔥 后台预转译完成：\(fileName) 新增转换 \(totalConverted) 个类，复用 \(totalReused) 个")
+            let rawResponse: String? = resources.withCString { resPtr in
+                payloadJSON.withCString { cmdPtr in
+                    guard let outPtr = nativeRuntimeRequest(resPtr, cmdPtr) else { return nil }
+                    defer { free(outPtr) }
+                    return String(cString: outPtr)
+                }
             }
+            guard let rawResponse,
+                  let respData = rawResponse.data(using: .utf8),
+                  let envelope = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                  let result = envelope["result"] as? [String: Any] else {
+                break
+            }
+
+            let converted = (result["converted"] as? NSNumber)?.intValue ?? 0
+            let reused = (result["reused"] as? NSNumber)?.intValue ?? 0
+            let next = (result["next"] as? NSNumber)?.intValue ?? from
+            let done = (result["done"] as? Bool) ?? false
+            let stopped = (result["stopped"] as? String) ?? ""
+
+            totalConverted += converted
+            totalReused += reused
+
+            if done {
+                finishedAll = true
+                break
+            }
+            if !stopped.isEmpty || next <= from {
+                break
+            }
+            from = next
+        }
+
+        if finishedAll {
+            warmLock.lock()
+            convertedAheadJars.insert(fileName)
+            warmLock.unlock()
+        }
+        if totalConverted > 0 {
+            log("🔥 后台预转译完成：\(fileName) 新增转换 \(totalConverted) 个类，复用 \(totalReused) 个")
         }
     }
 
@@ -859,6 +1081,23 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         let timeout = effectiveTimeout(for: query, api: api)
         log("➡️ 请求开始 [\(action)] key=\(sourceLabel) api=\(api) timeout=\(Int(timeout))s")
 
+        stateLock.lock()
+        activePhase = "downloading_jar"
+        activeSourceKey = sourceLabel
+        activeStartedAt = started
+        stateLock.unlock()
+
+        defer {
+            stateLock.lock()
+            if queueStats.active <= 1 {
+                activePhase = "idle"
+                activeSourceKey = ""
+                activeSiteDirPath = ""
+                activeStartedAt = 0
+            }
+            stateLock.unlock()
+        }
+
         let rawSpider = (query["spider"] ?? query["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let jarPath: URL
         do {
@@ -874,6 +1113,14 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
         let requestID = UUID().uuidString
         let payload = buildInputPayload(query: query, api: api, jarPath: jarPath, requestID: requestID, deadline: Int(timeout))
+        let siteDirPath = (payload["cache"] as? String) ?? ""
+        stateLock.lock()
+        activePhase = jvmStarted ? "running" : "starting_jvm"
+        activeSourceKey = sourceLabel
+        activeSiteDirPath = siteDirPath
+        activeStartedAt = started
+        stateLock.unlock()
+
         guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
             return (500, Self.jsonData(["error": "构造运行时请求 JSON 失败"]))
@@ -934,6 +1181,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
         let rewritten = Self.rewriteLocalProxy(value: finalObject, publicBase: publicBase, token: token)
         recordMetric(query: query, success: true, elapsed: elapsed)
+        scheduleIdleConvertAhead(jarURL: jarPath, api: api)
         guard JSONSerialization.isValidJSONObject(rewritten),
               let outData = try? JSONSerialization.data(withJSONObject: rewritten) else {
             log("✅ 请求完成 [\(action)] key=\(sourceLabel) (\(String(format: "%.2fs", elapsed))) bytes=2")
