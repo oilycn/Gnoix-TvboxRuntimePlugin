@@ -19,7 +19,7 @@ private final class TvboxRuntimeModule: GnoixModule {
         title: "TVBox 运行时",
         iconSystemName: "cpu",
         order: 990,
-        version: "1.0.1"
+        version: "1.0.2"
     )
 
     static let capabilities: Set<GnoixCapability> = []

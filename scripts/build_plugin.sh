@@ -160,7 +160,46 @@ FW_DIR="$STAGE_DIR/TvboxRuntimePlugin.framework"
 rm -rf "$STAGE_DIR"
 mkdir -p "$FW_DIR"
 
-echo "🔗 [3/4] 链接动态框架并保持导出符号..."
+echo "🔧 [3/5] 准备插件用静态库（修复 Darwin RTLD_FIRST -> RTLD_LAZY，避免 dyld 仅搜索宿主主二进制）..."
+PATCHED_RUNTIME_LIB="$BUILD_DIR/libTVAppleRuntime-plugin.a"
+cp "$APPLE_RUNTIME_DIR/lib/libTVAppleRuntime.a" "$PATCHED_RUNTIME_LIB"
+python3 - "$PATCHED_RUNTIME_LIB" <<'PY'
+import os, struct, subprocess, sys, tempfile
+
+archive = sys.argv[1]
+targets = [
+    (
+        "os_posix.o",
+        struct.pack("<4I", 0xD2800000, 0x52802001, 0xA8C17BFD, 0x14000000),
+        struct.pack("<4I", 0xD2800000, 0x52800021, 0xA8C17BFD, 0x14000000),
+    ),
+    (
+        "jni_util_md.o",
+        struct.pack("<6I", 0xB4000080, 0xA9417BFD, 0xA8C24FF4, 0xD65F03C0, 0x52802001, 0x94000000),
+        struct.pack("<6I", 0xB4000080, 0xA9417BFD, 0xA8C24FF4, 0xD65F03C0, 0x52800021, 0x94000000),
+    ),
+]
+
+with tempfile.TemporaryDirectory() as td:
+    for obj, old_bytes, new_bytes in targets:
+        subprocess.check_call(["ar", "x", archive, obj], cwd=td)
+        obj_path = os.path.join(td, obj)
+        data = open(obj_path, "rb").read()
+        old_count = data.count(old_bytes)
+        new_count = data.count(new_bytes)
+        if old_count == 1:
+            patched = data.replace(old_bytes, new_bytes, 1)
+            open(obj_path, "wb").write(patched)
+            subprocess.check_call(["ar", "r", archive, obj], cwd=td)
+            print(f"  ✅ 已修补 {obj}: RTLD_FIRST (0x100) -> RTLD_LAZY (0x1)")
+        elif old_count == 0 and new_count == 1:
+            print(f"  ℹ️  {obj} 已是 RTLD_LAZY (0x1)，跳过重复修补")
+        else:
+            sys.exit(f"❌ {obj} 指令匹配异常: old_count={old_count}, new_count={new_count}")
+    subprocess.check_call(["ranlib", archive])
+PY
+
+echo "🔗 [4/5] 链接动态框架并保持导出符号..."
 xcrun --sdk iphoneos clang++ \
   -target "$TARGET" \
   -isysroot "$SDK_PATH" \
@@ -169,7 +208,7 @@ xcrun --sdk iphoneos clang++ \
   -Wl,-rpath,@loader_path/Frameworks \
   -Wl,-rpath,@executable_path/Frameworks \
   -Wl,-export_dynamic \
-  -Wl,-force_load,"$APPLE_RUNTIME_DIR/lib/libTVAppleRuntime.a" \
+  -Wl,-force_load,"$PATCHED_RUNTIME_LIB" \
   "$OBJC_OBJ" \
   "$BUILD_DIR/TvboxRuntimePlugin-swift.o" \
   -F "$RESOLVED_PLUGINKIT_DIR" -framework GnoixPluginKit \
@@ -184,6 +223,21 @@ cp -R "$APPLE_RUNTIME_DIR/Resources/JavaHost" "$FW_DIR/JavaHost"
 if [[ -f "$APPLE_RUNTIME_DIR/runtime-version" ]]; then
   cp "$APPLE_RUNTIME_DIR/runtime-version" "$FW_DIR/runtime-version"
 fi
+
+# 反汇编强制校验：确保动态插件进程句柄使用 RTLD_LAZY (0x1)，而非仅搜索宿主主二进制的 RTLD_FIRST (0x100)
+echo "🔍 校验 process handle dlopen 标志（必须为 RTLD_LAZY）..."
+HANDLE_DISASM="$(xcrun llvm-objdump -d --disassemble-symbols=__ZN2os26get_default_process_handleEv,_getProcessHandle "$FW_DIR/TvboxRuntimePlugin")"
+echo "$HANDLE_DISASM"
+if grep -q "#0x100" <<< "$HANDLE_DISASM"; then
+  echo "❌ 检测到 RTLD_FIRST (#0x100) 残留，动态插件环境下 dlsym 将无法定位自身 JNI 符号！" >&2
+  exit 1
+fi
+LAZY_COUNT="$(grep -c "mov\tw1, #0x1" <<< "$HANDLE_DISASM" || true)"
+if [[ "$LAZY_COUNT" -lt 2 ]]; then
+  echo "❌ 未确认两处 process handle 均已改为 RTLD_LAZY (mov w1, #0x1)，实际匹配数: ${LAZY_COUNT}" >&2
+  exit 1
+fi
+echo "  ✅ 两处 dlopen(NULL, ...) 均已确认为 RTLD_LAZY (#0x1)"
 
 # 校验关键导出符号
 echo "🔍 校验关键导出符号..."
@@ -254,7 +308,7 @@ PY
 mkdir -p "$OUTPUT_ROOT"
 OUT_PKG="$OUTPUT_ROOT/TvboxRuntimePlugin.gnoixplugin"
 rm -f "$OUT_PKG"
-echo "📦 [4/4] 打包 ${OUT_PKG} ..."
+echo "📦 [5/5] 打包 ${OUT_PKG} ..."
 (cd "$STAGE_DIR" && zip -qry "$OUT_PKG" .)
 ls -lh "$OUT_PKG"
 echo "✅ 构建完成：${OUT_PKG}"

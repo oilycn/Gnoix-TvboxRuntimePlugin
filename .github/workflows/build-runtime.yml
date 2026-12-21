@@ -112,6 +112,24 @@ jobs:
             echo "命中紧凑 OpenJDK Zero 缓存，跳过重编"
             exit 0
           fi
+          # 说明：当 libTVAppleRuntime.a 作为动态 dlopen 插件加载时，os::get_default_process_handle 与
+          # getProcessHandle 中的 dlopen(NULL, RTLD_FIRST) 只会搜索宿主主二进制。scripts/build_plugin.sh
+          # 已包含幂等的 ARM64 指令级修补（RTLD_FIRST -> RTLD_LAZY）；此处若源码树已就绪也提前替换。
+          if [ -d build/apple-runtime/openjdk-mobile ]; then
+            python3 - <<'PY'
+          import pathlib
+          for rel in [
+              "build/apple-runtime/openjdk-mobile/src/hotspot/os/posix/os_posix.cpp",
+              "build/apple-runtime/openjdk-mobile/src/java.base/unix/native/libjava/jni_util_md.c",
+          ]:
+              p = pathlib.Path(rel)
+              if p.is_file():
+                  text = p.read_text(encoding="utf-8")
+                  if "dlopen(NULL, RTLD_FIRST)" in text:
+                      p.write_text(text.replace("dlopen(NULL, RTLD_FIRST)", "dlopen(NULL, RTLD_LAZY)"), encoding="utf-8")
+                      print(f"已源码修补 RTLD_FIRST -> RTLD_LAZY: {rel}")
+          PY
+          fi
           ./Scripts/build-apple-jvm.sh ios
 
       - name: Package Apple runtime
