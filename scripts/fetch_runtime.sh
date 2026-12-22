@@ -124,7 +124,7 @@ if [[ "${FETCH_HOTSPOT21:-1}" == "1" ]]; then
     cp -R "$TMP_DIR/hs_unpacked/conf/" "$HS_OUT/conf/"
     cp -R "$TMP_DIR/hs_unpacked/lib/security/" "$HS_OUT/lib/security/"
     cp "$TMP_DIR/hs_unpacked/lib/server/libjvm.dylib" "$HS_OUT/lib/server/"
-    for d in libjli.dylib libjava.dylib libjimage.dylib libverify.dylib libzip.dylib libnet.dylib libnio.dylib libextnet.dylib libprefs.dylib libsyslookup.dylib; do
+    for d in libjli.dylib libjava.dylib libjimage.dylib libverify.dylib libzip.dylib libnet.dylib libnio.dylib libextnet.dylib libprefs.dylib libsyslookup.dylib libmanagement.dylib libmanagement_ext.dylib libmanagement_agent.dylib libjaas.dylib libj2gss.dylib libj2pkcs11.dylib librmi.dylib; do
       cp "$TMP_DIR/hs_unpacked/lib/$d" "$HS_OUT/lib/"
     done
     cp "$TMP_DIR/hs_unpacked/lib/modules" "$HS_OUT/lib/"

@@ -333,6 +333,12 @@ public struct TvboxRuntimeSettingsView: View {
 
             Button {
                 TvboxEmbeddedHost.shared.resetMetrics()
+                if activeMode == .hotspotJIT {
+                    remoteMetrics = []
+                    TvboxWorkerCoordinator.shared.resetRemoteMetrics {
+                        DispatchQueue.main.async { refresh() }
+                    }
+                }
                 statusBanner = "已清空按源统计，所有源恢复冷启动超时"
                 refresh()
             } label: {
@@ -469,10 +475,19 @@ public struct TvboxRuntimeSettingsView: View {
         }
     }
 
+    private func updateExportedLogURL() {
+        exportedLogURL = TvboxEmbeddedHost.shared.exportDiagnosticLogURL(
+            activeEngineDescription: activeEngineDisplayText,
+            workerPID: activeMode == .hotspotJIT ? activeWorkerPID : nil,
+            remoteHealth: activeMode == .hotspotJIT ? remoteHealth : nil,
+            remoteMetrics: activeMode == .hotspotJIT ? remoteMetrics : nil
+        )
+    }
+
     private func reloadLogs() {
         runtimeLogText = TvboxEmbeddedHost.shared.readRecentLog()
         javaLogText = TvboxEmbeddedHost.shared.readRecentJavaLog()
-        exportedLogURL = TvboxEmbeddedHost.shared.exportDiagnosticLogURL()
+        updateExportedLogURL()
     }
 
     private func refresh() {
@@ -480,13 +495,19 @@ public struct TvboxRuntimeSettingsView: View {
         activeMode = TvboxWorkerCoordinator.shared.activeMode
         activeWorkerPID = TvboxWorkerCoordinator.shared.activeWorkerPID
         fallbackReason = TvboxWorkerCoordinator.shared.fallbackReason
-        exportedLogURL = TvboxEmbeddedHost.shared.exportDiagnosticLogURL()
+        updateExportedLogURL()
         if activeMode == .hotspotJIT {
             TvboxWorkerCoordinator.shared.fetchRemoteHealth { health in
-                DispatchQueue.main.async { self.remoteHealth = health }
+                DispatchQueue.main.async {
+                    self.remoteHealth = health
+                    self.updateExportedLogURL()
+                }
             }
             TvboxWorkerCoordinator.shared.fetchRemoteMetrics { list in
-                DispatchQueue.main.async { self.remoteMetrics = list }
+                DispatchQueue.main.async {
+                    self.remoteMetrics = list
+                    self.updateExportedLogURL()
+                }
             }
         }
         DispatchQueue.global(qos: .userInitiated).async {
@@ -496,12 +517,19 @@ public struct TvboxRuntimeSettingsView: View {
                 activeMode = TvboxWorkerCoordinator.shared.activeMode
                 activeWorkerPID = TvboxWorkerCoordinator.shared.activeWorkerPID
                 fallbackReason = TvboxWorkerCoordinator.shared.fallbackReason
+                updateExportedLogURL()
                 if activeMode == .hotspotJIT {
                     TvboxWorkerCoordinator.shared.fetchRemoteHealth { health in
-                        DispatchQueue.main.async { self.remoteHealth = health }
+                        DispatchQueue.main.async {
+                            self.remoteHealth = health
+                            self.updateExportedLogURL()
+                        }
                     }
                     TvboxWorkerCoordinator.shared.fetchRemoteMetrics { list in
-                        DispatchQueue.main.async { self.remoteMetrics = list }
+                        DispatchQueue.main.async {
+                            self.remoteMetrics = list
+                            self.updateExportedLogURL()
+                        }
                     }
                 }
             }

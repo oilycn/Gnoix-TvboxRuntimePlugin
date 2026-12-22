@@ -145,7 +145,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.1.2"
+        return "1.1.3"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
@@ -212,6 +212,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     public private(set) var resourcePath: String
     public private(set) var storageRoot: URL
+    public private(set) var workerLogsDir: URL
     private var jarsDir: URL
     private var runtimesDir: URL
     private var sitesDir: URL
@@ -224,6 +225,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         stateLock.lock()
         self.resourcePath = resourcePath
         self.storageRoot = storageRoot
+        self.workerLogsDir = storageRoot.appendingPathComponent("logs", isDirectory: true)
         self.jarsDir = storageRoot.appendingPathComponent("jars", isDirectory: true)
         self.runtimesDir = storageRoot.appendingPathComponent("runtimes", isDirectory: true)
         self.sitesDir = storageRoot.appendingPathComponent("sites", isDirectory: true)
@@ -231,7 +233,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         self.sourcesFile = storageRoot.appendingPathComponent("last_sources.json")
         stateLock.unlock()
 
-        for dir in [storageRoot, jarsDir, runtimesDir, sitesDir] {
+        for dir in [storageRoot, workerLogsDir, jarsDir, runtimesDir, sitesDir] {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         loadMetrics()
@@ -262,18 +264,27 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         self.resourcePath = bundle.resourcePath ?? Bundle.main.resourcePath ?? ""
 
         let fm = FileManager.default
-        let baseDir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? fm.temporaryDirectory
-        let root = baseDir.appendingPathComponent("GnoixTvboxRuntime", isDirectory: true)
+        let docsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first
+        let appSupportDir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        // 放在宿主 Documents 根目录下的隐藏点目录：既受 LiveProcess 安全作用域书签 100% 读写覆盖，又在插件覆盖升级时保留缓存。
+        let root: URL
+        if let docsDir {
+            root = docsDir.appendingPathComponent(".GnoixTvboxRuntime", isDirectory: true)
+        } else {
+            let baseDir = appSupportDir
+                ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? fm.temporaryDirectory
+            root = baseDir.appendingPathComponent("GnoixTvboxRuntime", isDirectory: true)
+        }
         self.storageRoot = root
+        self.workerLogsDir = root.appendingPathComponent("logs", isDirectory: true)
         self.jarsDir = root.appendingPathComponent("jars", isDirectory: true)
         self.runtimesDir = root.appendingPathComponent("runtimes", isDirectory: true)
         self.sitesDir = root.appendingPathComponent("sites", isDirectory: true)
         self.metricsFile = root.appendingPathComponent("metrics.json")
         self.sourcesFile = root.appendingPathComponent("last_sources.json")
 
-        for dir in [root, jarsDir, runtimesDir, sitesDir] {
+        for dir in [root, workerLogsDir, jarsDir, runtimesDir, sitesDir] {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         var resourceValues = URLResourceValues()
@@ -281,9 +292,37 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         var mutableRoot = root
         try? mutableRoot.setResourceValues(resourceValues)
 
+        Self.migrateLegacyStorageIfNeeded(to: root)
+
         loadMetrics()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.pruneLogsIfNeeded()
+        }
+    }
+
+    private static func migrateLegacyStorageIfNeeded(to newRoot: URL) {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let legacyRoot = appSupport.appendingPathComponent("GnoixTvboxRuntime", isDirectory: true)
+        let stdLegacy = (legacyRoot.path as NSString).standardizingPath
+        let stdNew = (newRoot.path as NSString).standardizingPath
+        guard stdLegacy != stdNew, fm.fileExists(atPath: legacyRoot.path) else {
+            return
+        }
+        let items = ["jars", "runtimes", "sites", "cds", "metrics.json", "last_sources.json"]
+        for name in items {
+            let src = legacyRoot.appendingPathComponent(name)
+            let dst = newRoot.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) else {
+                continue
+            }
+            do {
+                try fm.moveItem(at: src, to: dst)
+            } catch {
+                try? fm.copyItem(at: src, to: dst)
+            }
         }
     }
 
@@ -339,21 +378,138 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         log(message)
     }
 
+    private var workerRuntimeLogPath: String {
+        workerLogsDir.appendingPathComponent("tvbox-runtime.log").path
+    }
+
+    private var workerJavaLogPath: String {
+        workerLogsDir.appendingPathComponent("tvbox-java.log").path
+    }
+
+    private var legacyWorkerFallbackLogPath: String {
+        storageRoot.appendingPathComponent("tvbox-worker.log").path
+    }
+
+    private var workerFallbackSubdirLogPath: String {
+        workerLogsDir.appendingPathComponent("tvbox-worker.log").path
+    }
+
     public func readRecentLog(maxBytes: Int = 64 * 1024) -> String {
-        Self.readTail(path: logPath, maxBytes: maxBytes, emptyText: "暂无原生运行时日志。")
+        var sections: [String] = []
+        let hostPath = logPath
+        let stdHost = (hostPath as NSString).standardizingPath
+
+        if let hostContent = Self.readTailIfNonEmpty(path: hostPath, maxBytes: maxBytes) {
+            sections.append("--- 宿主协调日志 ---\n\(hostContent)")
+        }
+
+        let workerPath = workerRuntimeLogPath
+        if (workerPath as NSString).standardizingPath != stdHost,
+           let workerContent = Self.readTailIfNonEmpty(path: workerPath, maxBytes: maxBytes) {
+            sections.append("--- JIT Worker 运行日志 ---\n\(workerContent)")
+        }
+
+        let workerFbPath = workerFallbackSubdirLogPath
+        if (workerFbPath as NSString).standardizingPath != stdHost,
+           let workerFbContent = Self.readTailIfNonEmpty(path: workerFbPath, maxBytes: maxBytes) {
+            sections.append("--- JIT Worker 回退日志 ---\n\(workerFbContent)")
+        }
+
+        let legacyFbPath = legacyWorkerFallbackLogPath
+        if let legacyFbContent = Self.readTailIfNonEmpty(path: legacyFbPath, maxBytes: maxBytes) {
+            sections.append("--- Worker 遗留日志 ---\n\(legacyFbContent)")
+        }
+
+        if let fatalSummary = readLatestHotSpotFatalHeader(maxBytes: 4 * 1024) {
+            sections.append(fatalSummary)
+        }
+
+        if sections.isEmpty {
+            return "暂无原生运行时日志。"
+        }
+        return sections.joined(separator: "\n\n")
     }
 
     public func readRecentJavaLog(maxBytes: Int = 64 * 1024) -> String {
-        Self.readTail(path: javaLogPath, maxBytes: maxBytes, emptyText: "暂无 Java 输出日志（JVM 尚未启动或未产生输出）。")
+        var sections: [String] = []
+        let workerJava = workerJavaLogPath
+        let hostJava = javaLogPath
+        let stdWorkerJava = (workerJava as NSString).standardizingPath
+        let stdHostJava = (hostJava as NSString).standardizingPath
+
+        let workerContent = Self.readTailIfNonEmpty(path: workerJava, maxBytes: maxBytes)
+        let hostContent = (stdHostJava != stdWorkerJava) ? Self.readTailIfNonEmpty(path: hostJava, maxBytes: maxBytes) : nil
+
+        if let workerContent, let hostContent {
+            sections.append("--- JIT Worker Java 输出 ---\n\(workerContent)")
+            sections.append("--- 宿主 Zero Java 输出 ---\n\(hostContent)")
+            return sections.joined(separator: "\n\n")
+        }
+        if let workerContent {
+            return workerContent
+        }
+        if let hostContent {
+            return hostContent
+        }
+        return "暂无 Java 输出日志（JVM 尚未启动或未产生输出）。"
+    }
+
+    private func readLatestHotSpotFatalHeader(maxBytes: Int) -> String? {
+        let fm = FileManager.default
+        let dirs = deduplicatedPaths([
+            workerLogsDir.path,
+            logPath.isEmpty ? "" : (logPath as NSString).deletingLastPathComponent
+        ])
+        var latestPath: String?
+        var latestDate: Date = .distantPast
+        for dir in dirs {
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in items where name.hasPrefix("tvbox-hotspot-fatal-") && name.hasSuffix(".log") {
+                let full = (dir as NSString).appendingPathComponent(name)
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                   let mtime = attrs[.modificationDate] as? Date,
+                   mtime > latestDate {
+                    latestDate = mtime
+                    latestPath = full
+                }
+            }
+        }
+        guard let latestPath,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: latestPath)),
+              !data.isEmpty else {
+            return nil
+        }
+        let slice = data.count > maxBytes ? data.prefix(maxBytes) : data[...]
+        let text = String(decoding: slice, as: UTF8.self)
+        let name = (latestPath as NSString).lastPathComponent
+        return "--- 最新 HotSpot 崩溃头摘要（\(name)）---\n\(text)"
+    }
+
+    private func deduplicatedPaths(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for path in raw where !path.isEmpty {
+            let std = (path as NSString).standardizingPath
+            if seen.insert(std).inserted {
+                result.append(path)
+            }
+        }
+        return result
+    }
+
+    private static func readTailIfNonEmpty(path: String, maxBytes: Int) -> String? {
+        guard !path.isEmpty,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              !data.isEmpty else {
+            return nil
+        }
+        let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
+        let text = String(decoding: slice, as: UTF8.self)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
     }
 
     private static func readTail(path: String, maxBytes: Int, emptyText: String) -> String {
-        guard !path.isEmpty, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
-            return emptyText
-        }
-        guard !data.isEmpty else { return emptyText }
-        let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
-        return String(decoding: slice, as: UTF8.self)
+        readTailIfNonEmpty(path: path, maxBytes: maxBytes) ?? emptyText
     }
 
     private static let maxLogFileBytes: Int64 = 512 * 1024
@@ -362,20 +518,30 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     /// 自动裁剪超限日志并清理过期历史归档、崩溃日志和临时导出文件。
     public func pruneLogsIfNeeded() {
         let fm = FileManager.default
-        let workerLog = storageRoot.appendingPathComponent("tvbox-worker.log").path
-        for path in [logPath, javaLogPath, workerLog] where !path.isEmpty {
+        let logFiles = deduplicatedPaths([
+            logPath,
+            javaLogPath,
+            workerRuntimeLogPath,
+            workerJavaLogPath,
+            workerFallbackSubdirLogPath,
+            legacyWorkerFallbackLogPath
+        ])
+        for path in logFiles {
             trimLogFile(at: path, maxBytes: Self.maxLogFileBytes, keepBytes: Self.keepLogTailBytes)
         }
 
-        if !logPath.isEmpty {
-            let cachesDir = (logPath as NSString).deletingLastPathComponent
+        let logDirs = deduplicatedPaths([
+            logPath.isEmpty ? "" : (logPath as NSString).deletingLastPathComponent,
+            workerLogsDir.path
+        ])
+        let fatalCutoff = Date().addingTimeInterval(-24 * 3600)
+        for dir in logDirs {
             for obsolete in ["tvbox-runtime.previous.log", "tvbox-java.previous.log"] {
-                try? fm.removeItem(atPath: (cachesDir as NSString).appendingPathComponent(obsolete))
+                try? fm.removeItem(atPath: (dir as NSString).appendingPathComponent(obsolete))
             }
-            if let items = try? fm.contentsOfDirectory(atPath: cachesDir) {
-                let fatalCutoff = Date().addingTimeInterval(-24 * 3600)
+            if let items = try? fm.contentsOfDirectory(atPath: dir) {
                 for name in items where name.hasPrefix("tvbox-embedded-jvm-fatal-") || name.hasPrefix("tvbox-hotspot-fatal-") {
-                    let full = (cachesDir as NSString).appendingPathComponent(name)
+                    let full = (dir as NSString).appendingPathComponent(name)
                     if let attrs = try? fm.attributesOfItem(atPath: full),
                        let mtime = attrs[.modificationDate] as? Date,
                        mtime < fatalCutoff {
@@ -401,16 +567,31 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     public func clearLogs() {
         let fm = FileManager.default
-        let workerLog = storageRoot.appendingPathComponent("tvbox-worker.log").path
-        for path in [logPath, javaLogPath, workerLog] where !path.isEmpty {
+        let logFiles = deduplicatedPaths([
+            logPath,
+            javaLogPath,
+            workerRuntimeLogPath,
+            workerJavaLogPath,
+            workerFallbackSubdirLogPath,
+            legacyWorkerFallbackLogPath
+        ])
+        for path in logFiles {
             if fm.fileExists(atPath: path) {
                 try? Data().write(to: URL(fileURLWithPath: path), options: .atomic)
             }
         }
-        if !logPath.isEmpty {
-            let cachesDir = (logPath as NSString).deletingLastPathComponent
+        let logDirs = deduplicatedPaths([
+            logPath.isEmpty ? "" : (logPath as NSString).deletingLastPathComponent,
+            workerLogsDir.path
+        ])
+        for dir in logDirs {
             for obsolete in ["tvbox-runtime.previous.log", "tvbox-java.previous.log"] {
-                try? fm.removeItem(atPath: (cachesDir as NSString).appendingPathComponent(obsolete))
+                try? fm.removeItem(atPath: (dir as NSString).appendingPathComponent(obsolete))
+            }
+            if let items = try? fm.contentsOfDirectory(atPath: dir) {
+                for name in items where name.hasPrefix("tvbox-embedded-jvm-fatal-") || name.hasPrefix("tvbox-hotspot-fatal-") {
+                    try? fm.removeItem(atPath: (dir as NSString).appendingPathComponent(name))
+                }
             }
         }
     }
@@ -435,38 +616,60 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     }
 
     /// 导出包含概览、按源统计、原生/请求日志与 Java 输出日志的临时 `.txt` 文件，供系统分享。
-    public func exportDiagnosticLogURL() -> URL? {
+    public func exportDiagnosticLogURL(
+        activeEngineDescription: String? = nil,
+        workerPID: Int32? = nil,
+        remoteHealth: [String: Any]? = nil,
+        remoteMetrics: [TvboxSourceMetric]? = nil
+    ) -> URL? {
         pruneLogsIfNeeded()
         let snap = snapshot()
         let timestamp = Int(Date().timeIntervalSince1970)
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("TvboxRuntime_Logs_\(timestamp).txt")
 
+        let detail = remoteHealth?["javaDetail"] as? [String: Any]
+        let queueDict = remoteHealth?["queue"] as? [String: Any]
+        let effectiveJVMStarted = (remoteHealth?["javaStarted"] as? Bool) ?? snap.jvmStarted
+        let effectiveJVMFailed = (detail?["failed"] as? Bool) ?? snap.jvmFailed
+        let effectiveHeapMB = (detail?["heapLimitMB"] as? NSNumber)?.uint64Value ?? snap.heapLimitMB
+        let effectiveLastError = (detail?["lastError"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? snap.lastError
+        let effectiveActive = (queueDict?["active"] as? NSNumber)?.intValue ?? snap.queue.active
+        let effectiveWaiting = (queueDict?["waiting"] as? NSNumber)?.intValue ?? snap.queue.waiting
+        let effectiveCompleted = (queueDict?["completed"] as? NSNumber)?.intValue ?? snap.queue.completed
+        let effectiveFailed = (queueDict?["failed"] as? NSNumber)?.intValue ?? snap.queue.failed
+        let effectiveMetrics = (remoteMetrics?.isEmpty == false ? remoteMetrics! : snap.metrics)
+
         var lines: [String] = []
         lines.append("=== TVBox 本地运行时诊断报告 ===")
         lines.append("导出时间：\(ISO8601DateFormatter().string(from: Date()))")
         lines.append("插件版本：\(Self.serviceVersion) | runtime-version：\(snap.runtimeVersion)")
-        lines.append("本机可用：\(snap.isAvailable) | JVM 已启动：\(snap.jvmStarted) | JVM 失败：\(snap.jvmFailed)")
-        lines.append("堆内存上限：\(snap.heapLimitMB) MB | 并发上限：\(snap.maxConcurrency)")
-        lines.append("请求统计：活跃=\(snap.queue.active) 等待=\(snap.queue.waiting) 成功=\(snap.queue.completed) 失败=\(snap.queue.failed)")
+        if let activeEngineDescription, !activeEngineDescription.isEmpty {
+            let pidPart = (workerPID ?? 0) > 0 ? " | Worker PID：\(workerPID!)" : ""
+            lines.append("执行引擎：\(activeEngineDescription)\(pidPart)")
+        }
+        lines.append("本机可用：\(snap.isAvailable) | JVM 已启动：\(effectiveJVMStarted) | JVM 失败：\(effectiveJVMFailed)")
+        lines.append("堆内存上限：\(effectiveHeapMB) MB | 并发上限：\(snap.maxConcurrency)")
+        lines.append("请求统计：活跃=\(effectiveActive) 等待=\(effectiveWaiting) 成功=\(effectiveCompleted) 失败=\(effectiveFailed)")
         lines.append("缓存占用：\(ByteCountFormatter.string(fromByteCount: snap.cacheBytes, countStyle: .file))")
-        if !snap.lastError.isEmpty {
-            lines.append("最近错误：\(snap.lastError)")
+        lines.append("共享存储：\(storageRoot.path)")
+        if !effectiveLastError.isEmpty {
+            lines.append("最近错误：\(effectiveLastError)")
         }
         lines.append("")
-        lines.append("=== 按源统计（\(snap.metrics.count)）===")
-        if snap.metrics.isEmpty {
+        lines.append("=== 按源统计（\(effectiveMetrics.count)）===")
+        if effectiveMetrics.isEmpty {
             lines.append("（暂无）")
         } else {
-            for item in snap.metrics {
+            for item in effectiveMetrics {
                 lines.append("- \(item.key): 成功=\(item.success) 失败=\(item.failure) 均耗时=\(String(format: "%.2fs", item.avgLatency)) 最近耗时=\(String(format: "%.2fs", item.lastLatency)) 错误=\(item.lastError)")
             }
         }
         lines.append("")
-        lines.append("=== 原生与请求日志（\(logPath)）===")
+        lines.append("=== 原生与请求日志（宿主：\(logPath) | Worker：\(workerRuntimeLogPath)）===")
         lines.append(readRecentLog(maxBytes: 256 * 1024))
         lines.append("")
-        lines.append("=== Java 输出日志（\(javaLogPath)）===")
+        lines.append("=== Java 输出日志（Worker：\(workerJavaLogPath) | 宿主：\(javaLogPath)）===")
         lines.append(readRecentJavaLog(maxBytes: 256 * 1024))
 
         let content = lines.joined(separator: "\n")

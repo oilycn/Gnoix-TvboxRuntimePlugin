@@ -338,7 +338,8 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         let resPath = TvboxEmbeddedHost.shared.resourcePath
         let pluginRoot = (resPath as NSString).deletingLastPathComponent
         let storageRoot = TvboxEmbeddedHost.shared.storageRoot.path
-        let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first?.path ?? NSTemporaryDirectory()
+        let workerLogsDir = TvboxEmbeddedHost.shared.workerLogsDir.path
+        try? fm.createDirectory(atPath: workerLogsDir, withIntermediateDirectories: true)
         let workerDylib = (resPath as NSString).appendingPathComponent("HotSpot21/libTvboxJITWorker.dylib")
 
         let ipcDir = prepareIPCDirectory()
@@ -350,7 +351,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         let config: [String: Any] = [
             "resourcePath": resPath,
             "storageRoot": storageRoot,
-            "cacheDir": cacheDir,
+            "cacheDir": workerLogsDir,
             "port": Int(Self.preferredPort),
             "authToken": workerAuthToken,
             "readyFilePath": readyPath,
@@ -361,7 +362,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             return "构造 JIT Worker 配置 JSON 失败"
         }
 
-        let bookmarks = [ipcDir, pluginRoot, resPath, storageRoot, cacheDir]
+        let bookmarks = [ipcDir, pluginRoot, resPath, storageRoot, workerLogsDir]
 
         TvboxEmbeddedHost.shared.appendDiagnosticLog("🚀 正在拉起独立 LiveProcess HotSpot 21 真 JIT Worker (nonce=\(nonce))...")
         let pid = hostSpawnWorker(
@@ -475,7 +476,8 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         let fm = FileManager.default
         let resPath = TvboxEmbeddedHost.shared.resourcePath
         let storageRoot = TvboxEmbeddedHost.shared.storageRoot.path
-        let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first?.path ?? NSTemporaryDirectory()
+        let workerLogsDir = TvboxEmbeddedHost.shared.workerLogsDir.path
+        try? fm.createDirectory(atPath: workerLogsDir, withIntermediateDirectories: true)
         let ver = TvboxEmbeddedHost.shared.runtimeVersion
         let heapMB = TvboxEmbeddedHost.shared.heapLimitMB
         let cdsDir = (storageRoot as NSString).appendingPathComponent("cds")
@@ -499,7 +501,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             let cfg: [String: Any] = [
                 "resourcePath": resPath,
                 "storageRoot": storageRoot,
-                "cacheDir": cacheDir,
+                "cacheDir": workerLogsDir,
                 "archivePath": archivePath,
                 "statusFilePath": statusPath
             ]
@@ -512,7 +514,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
                 dylibPath: mainBinary,
                 entrySymbol: "GnoixTvboxZeroDumpCDSMain",
                 configJSON: cfgJSON,
-                bookmarkPaths: [ipcDir, pluginRoot, resPath, storageRoot, cacheDir],
+                bookmarkPaths: [ipcDir, pluginRoot, resPath, storageRoot, workerLogsDir],
                 enableJIT: false,
                 jitAbortPath: nil
             )
@@ -576,6 +578,21 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             }
             list.sort { $0.lastSeen == $1.lastSeen ? $0.key < $1.key : $0.lastSeen > $1.lastSeen }
             completion(list)
+        }.resume()
+    }
+
+    public func resetRemoteMetrics(completion: (() -> Void)? = nil) {
+        let port = activeWorkerPort
+        guard let url = URL(string: "http://127.0.0.1:\(port)/metrics/reset") else {
+            completion?()
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 3
+        req.setValue("Bearer \(workerAuthToken)", forHTTPHeaderField: "Authorization")
+        URLSession.shared.dataTask(with: req) { _, _, _ in
+            completion?()
         }.resume()
     }
 }

@@ -14,6 +14,7 @@
 #import "../Native/TvboxAppleRuntime.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <os/proc.h>
 #include <pthread.h>
@@ -22,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <TargetConditionals.h>
 #include <jni.h>
 
@@ -74,6 +76,62 @@ static NSString *javaLogFilePath(void) {
     return [effectiveCacheDirectory() stringByAppendingPathComponent:@"tvbox-java.log"];
 }
 
+static BOOL appendDataToPath(NSString *path, NSData *data) {
+    if (!path.length || !data.length) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES
+                   attributes:nil
+                        error:NULL];
+    if (![fm fileExistsAtPath:path]) {
+        if ([data writeToFile:path atomically:YES]) {
+            return YES;
+        }
+    } else {
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (handle) {
+            BOOL ok = NO;
+            @try {
+                [handle seekToEndOfFile];
+                [handle writeData:data];
+                ok = YES;
+            } @catch (NSException *ignored) {}
+            [handle closeFile];
+            if (ok) return YES;
+        }
+    }
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        ssize_t written = write(fd, data.bytes, data.length);
+        close(fd);
+        return written == (ssize_t)data.length;
+    }
+    return NO;
+}
+
+static void trimLogFileInPlace(NSString *logPath, NSUInteger maxBytes, NSUInteger keepBytes, NSString *previousName) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:NULL];
+    if ([attrs fileSize] > maxBytes) {
+        NSData *existing = [NSData dataWithContentsOfFile:logPath];
+        if (existing.length > keepBytes) {
+            NSData *tail = [existing subdataWithRange:NSMakeRange(existing.length - keepBytes, keepBytes)];
+            const char *bytes = tail.bytes;
+            const char *nl = memchr(bytes, '\n', tail.length);
+            if (nl && (NSUInteger)(nl - bytes + 1) < tail.length) {
+                tail = [tail subdataWithRange:NSMakeRange((NSUInteger)(nl - bytes + 1), tail.length - (NSUInteger)(nl - bytes + 1))];
+            }
+            [tail writeToFile:logPath atomically:YES];
+        }
+    }
+    if (previousName.length > 0) {
+        NSString *previous = [[logPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:previousName];
+        if ([fm fileExistsAtPath:previous]) {
+            [fm removeItemAtPath:previous error:NULL];
+        }
+    }
+}
+
 static void runtimeLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void runtimeLog(NSString *format, ...) {
     va_list args;
@@ -87,58 +145,18 @@ static void runtimeLog(NSString *format, ...) {
     pthread_mutex_lock(&logLock);
     @autoreleasepool {
         NSString *logPath = runtimeLogFilePath();
-        NSFileManager *fm = [NSFileManager defaultManager];
-        [fm createDirectoryAtPath:[logPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:NULL];
-        NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:NULL];
-        if ([attrs fileSize] > 512 * 1024) {
-            NSData *existing = [NSData dataWithContentsOfFile:logPath];
-            NSUInteger keep = 256 * 1024;
-            if (existing.length > keep) {
-                NSData *tail = [existing subdataWithRange:NSMakeRange(existing.length - keep, keep)];
-                const char *bytes = tail.bytes;
-                const char *nl = memchr(bytes, '\n', tail.length);
-                if (nl && (NSUInteger)(nl - bytes + 1) < tail.length) {
-                    tail = [tail subdataWithRange:NSMakeRange((NSUInteger)(nl - bytes + 1), tail.length - (NSUInteger)(nl - bytes + 1))];
-                }
-                [tail writeToFile:logPath atomically:YES];
-            }
-            NSString *previous = [[logPath stringByDeletingLastPathComponent]
-                                  stringByAppendingPathComponent:@"tvbox-runtime.previous.log"];
-            [fm removeItemAtPath:previous error:NULL];
-        }
+        trimLogFileInPlace(logPath, 512 * 1024, 256 * 1024, @"tvbox-runtime.previous.log");
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
         NSString *line = [NSString stringWithFormat:@"%@ [JIT] %@\n", [df stringFromDate:[NSDate date]], message];
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
         if (data) {
-            BOOL wrote = NO;
-            if (![fm fileExistsAtPath:logPath]) {
-                wrote = [data writeToFile:logPath atomically:YES];
-            } else {
-                NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:logPath];
-                if (handle) {
-                    @try {
-                        [handle seekToEndOfFile];
-                        [handle writeData:data];
-                        wrote = YES;
-                    } @catch (NSException *ignored) {}
-                    [handle closeFile];
-                }
-            }
-            if (!wrote) {
-                NSString *fallbackPath = [effectiveStorageRoot() stringByAppendingPathComponent:@"tvbox-worker.log"];
-                [fm createDirectoryAtPath:[fallbackPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:NULL];
-                if (![fm fileExistsAtPath:fallbackPath]) {
-                    [data writeToFile:fallbackPath atomically:YES];
-                } else {
-                    NSFileHandle *fbHandle = [NSFileHandle fileHandleForWritingAtPath:fallbackPath];
-                    if (fbHandle) {
-                        @try {
-                            [fbHandle seekToEndOfFile];
-                            [fbHandle writeData:data];
-                        } @catch (NSException *ignored) {}
-                        [fbHandle closeFile];
-                    }
+            if (!appendDataToPath(logPath, data)) {
+                NSString *fallbackLogs = [[effectiveStorageRoot() stringByAppendingPathComponent:@"logs"]
+                                          stringByAppendingPathComponent:@"tvbox-worker.log"];
+                if (!appendDataToPath(fallbackLogs, data)) {
+                    NSString *legacyFallback = [effectiveStorageRoot() stringByAppendingPathComponent:@"tvbox-worker.log"];
+                    appendDataToPath(legacyFallback, data);
                 }
             }
         }
@@ -302,23 +320,26 @@ static char *performRequest(JNIEnv *env, const char *requestJSON) {
     return result;
 }
 
-static void redirectJavaStreamsToFile(JNIEnv *env) {
-    NSString *logPath = javaLogFilePath();
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:[logPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:NULL];
-    NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:NULL];
-    if ([attrs fileSize] > 2 * 1024 * 1024) {
-        NSString *previous = [[logPath stringByDeletingLastPathComponent]
-                              stringByAppendingPathComponent:@"tvbox-java.previous.log"];
-        [fm removeItemAtPath:previous error:NULL];
-        [fm moveItemAtPath:logPath toPath:previous error:NULL];
+static BOOL tryRedirectJavaStreamsToPath(JNIEnv *env, NSString *logPath, NSString **outFailureReason) {
+    if (outFailureReason) *outFailureReason = nil;
+    if (!logPath.length) {
+        if (outFailureReason) *outFailureReason = @"路径为空";
+        return NO;
     }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:[logPath stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES
+                   attributes:nil
+                        error:NULL];
+    trimLogFileInPlace(logPath, 512 * 1024, 256 * 1024, @"tvbox-java.previous.log");
+
     jclass fosClass = (*env)->FindClass(env, "java/io/FileOutputStream");
     jclass psClass = (*env)->FindClass(env, "java/io/PrintStream");
     jclass sysClass = (*env)->FindClass(env, "java/lang/System");
     if (!fosClass || !psClass || !sysClass) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        return;
+        if (outFailureReason) *outFailureReason = @"找不到基础 IO/System 类";
+        return NO;
     }
     jmethodID fosInit = (*env)->GetMethodID(env, fosClass, "<init>", "(Ljava/lang/String;Z)V");
     jmethodID psInit = (*env)->GetMethodID(env, psClass, "<init>", "(Ljava/io/OutputStream;ZLjava/lang/String;)V");
@@ -326,6 +347,7 @@ static void redirectJavaStreamsToFile(JNIEnv *env) {
     jmethodID setErr = (*env)->GetStaticMethodID(env, sysClass, "setErr", "(Ljava/io/PrintStream;)V");
     jstring jPath = (*env)->NewStringUTF(env, logPath.UTF8String);
     jstring jCharset = (*env)->NewStringUTF(env, "UTF-8");
+    BOOL success = NO;
     if (fosInit && psInit && setOut && setErr && jPath && jCharset) {
         jobject fos = (*env)->NewObject(env, fosClass, fosInit, jPath, JNI_TRUE);
         if (fos && !(*env)->ExceptionCheck(env)) {
@@ -333,17 +355,70 @@ static void redirectJavaStreamsToFile(JNIEnv *env) {
             if (ps && !(*env)->ExceptionCheck(env)) {
                 (*env)->CallStaticVoidMethod(env, sysClass, setOut, ps);
                 (*env)->CallStaticVoidMethod(env, sysClass, setErr, ps);
+                if (!(*env)->ExceptionCheck(env)) {
+                    success = YES;
+                }
                 (*env)->DeleteLocalRef(env, ps);
             }
             (*env)->DeleteLocalRef(env, fos);
         }
     }
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if ((*env)->ExceptionCheck(env)) {
+        jthrowable ex = (*env)->ExceptionOccurred(env);
+        (*env)->ExceptionClear(env);
+        if (outFailureReason) {
+            NSString *desc = nil;
+            if (ex) {
+                jclass exCls = (*env)->GetObjectClass(env, ex);
+                jmethodID toStr = exCls ? (*env)->GetMethodID(env, exCls, "toString", "()Ljava/lang/String;") : NULL;
+                if (toStr) {
+                    jstring jDesc = (jstring)(*env)->CallObjectMethod(env, ex, toStr);
+                    if (jDesc && !(*env)->ExceptionCheck(env)) {
+                        const char *utf = (*env)->GetStringUTFChars(env, jDesc, NULL);
+                        if (utf) {
+                            desc = @(utf);
+                            (*env)->ReleaseStringUTFChars(env, jDesc, utf);
+                        }
+                        (*env)->DeleteLocalRef(env, jDesc);
+                    } else if ((*env)->ExceptionCheck(env)) {
+                        (*env)->ExceptionClear(env);
+                    }
+                }
+                if (exCls) (*env)->DeleteLocalRef(env, exCls);
+                (*env)->DeleteLocalRef(env, ex);
+            }
+            *outFailureReason = desc.length > 0 ? desc : @"FileOutputStream 构造或重定向抛出异常";
+        }
+    } else if (!success && outFailureReason) {
+        *outFailureReason = @"JNI 方法解析失败";
+    }
     if (jPath) (*env)->DeleteLocalRef(env, jPath);
     if (jCharset) (*env)->DeleteLocalRef(env, jCharset);
     (*env)->DeleteLocalRef(env, fosClass);
     (*env)->DeleteLocalRef(env, psClass);
     (*env)->DeleteLocalRef(env, sysClass);
+    return success;
+}
+
+static void redirectJavaStreamsToFile(JNIEnv *env) {
+    NSString *primaryPath = javaLogFilePath();
+    NSString *reason = nil;
+    if (tryRedirectJavaStreamsToPath(env, primaryPath, &reason)) {
+        runtimeLog(@"✅ 已将 HotSpot Java 输出重定向至 %@", primaryPath);
+        return;
+    }
+    runtimeLog(@"⚠️ 重定向 Java 输出至 %@ 失败：%@", primaryPath, reason ?: @"未知原因");
+
+    NSString *fallbackPath = [[effectiveStorageRoot() stringByAppendingPathComponent:@"logs"]
+                              stringByAppendingPathComponent:@"tvbox-java.log"];
+    if (![fallbackPath isEqualToString:primaryPath]) {
+        NSString *fbReason = nil;
+        if (tryRedirectJavaStreamsToPath(env, fallbackPath, &fbReason)) {
+            runtimeLog(@"✅ 已将 HotSpot Java 输出回退重定向至 %@", fallbackPath);
+        } else {
+            runtimeLog(@"❌ 回退重定向 Java 输出至 %@ 仍失败：%@", fallbackPath, fbReason ?: @"未知原因");
+        }
+    }
 }
 
 static bool loadHotSpotAndBridgesLocked(NSString *hotspotDir) {
@@ -374,7 +449,14 @@ static bool loadHotSpotAndBridgesLocked(NSString *hotspotDir) {
         @"libnio.dylib",
         @"libextnet.dylib",
         @"libprefs.dylib",
-        @"libsyslookup.dylib"
+        @"libsyslookup.dylib",
+        @"libmanagement.dylib",
+        @"libmanagement_ext.dylib",
+        @"libmanagement_agent.dylib",
+        @"libjaas.dylib",
+        @"libj2gss.dylib",
+        @"libj2pkcs11.dylib",
+        @"librmi.dylib"
     ];
     for (NSString *name in coreDylibs) {
         NSString *p = [libDir stringByAppendingPathComponent:name];
@@ -568,6 +650,7 @@ static char *ensureRuntimeLocked(const char *resourcePath, JNIEnv **outEnv) {
         @"-Djava.awt.headless=true",
         [@"-Duser.timezone=" stringByAppendingString:NSTimeZone.localTimeZone.name],
         [@"-Djava.home=" stringByAppendingString:hotspotDir],
+        [@"-Djava.library.path=" stringByAppendingFormat:@"%@/lib:%@", hotspotDir, hotspotDir],
         [@"-Djava.class.path=" stringByAppendingString:classpath],
         [@"-Djava.io.tmpdir=" stringByAppendingString:NSTemporaryDirectory()]
     ]];
