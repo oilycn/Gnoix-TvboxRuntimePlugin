@@ -101,16 +101,34 @@ static void runtimeLog(NSString *format, ...) {
         NSString *line = [NSString stringWithFormat:@"%@ [JIT] %@\n", [df stringFromDate:[NSDate date]], message];
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
         if (data) {
+            BOOL wrote = NO;
             if (![fm fileExistsAtPath:logPath]) {
-                [data writeToFile:logPath atomically:YES];
+                wrote = [data writeToFile:logPath atomically:YES];
             } else {
                 NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:logPath];
                 if (handle) {
                     @try {
                         [handle seekToEndOfFile];
                         [handle writeData:data];
+                        wrote = YES;
                     } @catch (NSException *ignored) {}
                     [handle closeFile];
+                }
+            }
+            if (!wrote) {
+                NSString *fallbackPath = [effectiveStorageRoot() stringByAppendingPathComponent:@"tvbox-worker.log"];
+                [fm createDirectoryAtPath:[fallbackPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:NULL];
+                if (![fm fileExistsAtPath:fallbackPath]) {
+                    [data writeToFile:fallbackPath atomically:YES];
+                } else {
+                    NSFileHandle *fbHandle = [NSFileHandle fileHandleForWritingAtPath:fallbackPath];
+                    if (fbHandle) {
+                        @try {
+                            [fbHandle seekToEndOfFile];
+                            [fbHandle writeData:data];
+                        } @catch (NSException *ignored) {}
+                        [fbHandle closeFile];
+                    }
                 }
             }
         }

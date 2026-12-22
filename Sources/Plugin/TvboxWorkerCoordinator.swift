@@ -5,8 +5,9 @@
 //  SPDX-License-Identifier: GPL-3.0-only
 //  协调宿主内 Zero (免 JIT) 与独立 LiveProcess 子进程 HotSpot 21 (真 JIT) 双引擎生命周期：
 //  - 新宿主且配对文件就绪：优先拉起 LiveProcess HotSpot 21 JIT Worker（支持非 TXM 与 iOS 26 TXM）
-//  - 旧宿主 / 未配置配对文件 / VPN 未开 / JIT 失败：自动无缝回退宿主内 OpenJDK Zero + AppCDS
-//  - Zero 模式下若 Zero AppCDS 归档尚不存在，空闲时借用短命 LiveProcess 后台生成以加速后续冷启动
+//  - 严格单飞串行化：防止多处入口并发拉起多个 LiveProcess 实例互相踩踏
+//  - 动态端口回报：Worker 绑定实际端口后经 .worker_ipc/worker_ready_<nonce>.json 通知宿主，避免 9981 被占时误报 VPN 超时
+//  - 旧宿主 / 未配置配对文件 / VPN 未开 / JIT 失败：自动无缝回退宿主内 OpenJDK Zero + AppCDS，并给出真实阶段原因
 //
 
 import Foundation
@@ -25,11 +26,14 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
     private static let localAPITokenKey = "TvboxRuntime.LocalAPIToken"
     private static let preferredPort: UInt16 = 9981
 
+    /// 单飞串行锁：确保同一时刻只有一个线程执行 JIT Worker / Zero 启动与重启流程
+    private let ensureLock = NSLock()
     private let lock = NSLock()
     private let lifecycleQueue = DispatchQueue(label: "tvbox.worker.coordinator", qos: .userInitiated)
 
     private var _activeMode: TvboxActiveEngineMode = .starting
     private var _activeWorkerPID: Int32 = 0
+    private var _activeWorkerPort: UInt16 = 0
     private var _fallbackReason: String = ""
     private var _cdsDumpScheduled = false
     private let workerAuthToken: String = TvboxLoopbackHTTPServer.shared.authToken
@@ -60,6 +64,12 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         return _activeWorkerPID
     }
 
+    public var activeWorkerPort: UInt16 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _activeWorkerPort > 0 ? _activeWorkerPort : Self.preferredPort
+    }
+
     public var fallbackReason: String {
         lock.lock()
         defer { lock.unlock() }
@@ -70,9 +80,10 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         lock.lock()
         let mode = _activeMode
         let pid = _activeWorkerPID
+        let port = _activeWorkerPort > 0 ? _activeWorkerPort : Self.preferredPort
         lock.unlock()
         if mode == .hotspotJIT && pid > 0 {
-            return "http://127.0.0.1:\(Self.preferredPort)"
+            return "http://127.0.0.1:\(port)"
         }
         return TvboxLoopbackHTTPServer.shared.baseURLString
     }
@@ -87,6 +98,67 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         let jvmDylib = (res as NSString).appendingPathComponent("HotSpot21/lib/server/libjvm.dylib")
         let fm = FileManager.default
         return fm.fileExists(atPath: workerDylib) && fm.fileExists(atPath: jvmDylib)
+    }
+
+    // MARK: - Worker IPC 目录（置于 Documents/Plugins/tvbox-runtime/.worker_ipc 下，确保安全作用域书签稳定可用）
+
+    private func prepareIPCDirectory() -> String {
+        let resPath = TvboxEmbeddedHost.shared.resourcePath
+        let pluginRoot = (resPath as NSString).deletingLastPathComponent
+        let ipcDir = (pluginRoot as NSString).appendingPathComponent(".worker_ipc")
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: ipcDir, withIntermediateDirectories: true)
+
+        // 清理 5 分钟前的过期状态/标志文件
+        if let items = try? fm.contentsOfDirectory(atPath: ipcDir) {
+            let cutoff = Date().addingTimeInterval(-300)
+            for name in items {
+                let full = (ipcDir as NSString).appendingPathComponent(name)
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                   let mtime = attrs[.modificationDate] as? Date,
+                   mtime < cutoff {
+                    try? fm.removeItem(atPath: full)
+                }
+            }
+        }
+        return ipcDir
+    }
+
+    private func readStatusLines(from path: String) -> [String] {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return []
+        }
+        return text
+            .split(whereSeparator: { $0.isNewline })
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func compactStageSummary(from lines: [String]) -> String {
+        guard let last = lines.last else { return "" }
+        if let idx = last.range(of: "] ") {
+            return String(last[idx.upperBound...])
+        }
+        return last
+    }
+
+    private func dumpStatusTraceToDiagnosticLog(_ lines: [String], prefix: String) {
+        guard !lines.isEmpty else {
+            TvboxEmbeddedHost.shared.appendDiagnosticLog("\(prefix)：未收到 Worker 阶段回报（可能书签或 LiveProcess 入口未执行）")
+            return
+        }
+        let tail = lines.suffix(12).joined(separator: " | ")
+        TvboxEmbeddedHost.shared.appendDiagnosticLog("\(prefix)：\(tail)")
+    }
+
+    private func readReadyPort(from path: String) -> UInt16? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let num = (obj["port"] as? NSNumber)?.intValue,
+              num > 0, num <= 65535 else {
+            return nil
+        }
+        return UInt16(num)
     }
 
     // MARK: - 宿主零耦合探测（GnoixHeadlessWorkerHost）
@@ -165,7 +237,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         fn(cls, sel, pid)
     }
 
-    // MARK: - 启动与自愈
+    // MARK: - 启动与自愈（单飞串行）
 
     public func bootstrapAsync() {
         lifecycleQueue.async { [weak self] in
@@ -181,14 +253,18 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
 
     @discardableResult
     public func ensureRunningSync(forceRestart: Bool = false) -> String? {
+        ensureLock.lock()
+        defer { ensureLock.unlock() }
+
         lock.lock()
         let curMode = _activeMode
         let curPID = _activeWorkerPID
+        let curPort = _activeWorkerPort > 0 ? _activeWorkerPort : Self.preferredPort
         lock.unlock()
 
         if !forceRestart {
-            if curMode == .hotspotJIT && curPID > 0 && hostIsWorkerAlive(curPID) && probeJITHealth(timeout: 0.6) {
-                return "http://127.0.0.1:\(Self.preferredPort)"
+            if curMode == .hotspotJIT && curPID > 0 && hostIsWorkerAlive(curPID) && probeJITHealth(port: curPort, timeout: 0.6) {
+                return "http://127.0.0.1:\(curPort)"
             }
             if curMode == .zeroFallback && TvboxLoopbackHTTPServer.shared.isRunning {
                 let ok = TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: Self.preferredPort)
@@ -206,6 +282,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             TvboxLoopbackHTTPServer.shared.stop()
             lock.lock()
             _activeWorkerPID = 0
+            _activeWorkerPort = 0
             _activeMode = .starting
             _fallbackReason = ""
             lock.unlock()
@@ -220,6 +297,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             }
             lock.lock()
             _activeWorkerPID = 0
+            _activeWorkerPort = 0
             _activeMode = .zeroFallback
             _fallbackReason = reason
             lock.unlock()
@@ -258,28 +336,34 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
 
         let fm = FileManager.default
         let resPath = TvboxEmbeddedHost.shared.resourcePath
+        let pluginRoot = (resPath as NSString).deletingLastPathComponent
         let storageRoot = TvboxEmbeddedHost.shared.storageRoot.path
         let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first?.path ?? NSTemporaryDirectory()
         let workerDylib = (resPath as NSString).appendingPathComponent("HotSpot21/libTvboxJITWorker.dylib")
-        let abortPath = (storageRoot as NSString).appendingPathComponent("worker_jit_abort.flag")
-        try? fm.removeItem(atPath: abortPath)
+
+        let ipcDir = prepareIPCDirectory()
+        let nonce = String(UUID().uuidString.prefix(8))
+        let abortPath = (ipcDir as NSString).appendingPathComponent("worker_abort_\(nonce).flag")
+        let readyPath = (ipcDir as NSString).appendingPathComponent("worker_ready_\(nonce).json")
+        let statusPath = (ipcDir as NSString).appendingPathComponent("worker_status_\(nonce).log")
 
         let config: [String: Any] = [
             "resourcePath": resPath,
             "storageRoot": storageRoot,
             "cacheDir": cacheDir,
             "port": Int(Self.preferredPort),
-            "authToken": workerAuthToken
+            "authToken": workerAuthToken,
+            "readyFilePath": readyPath,
+            "statusFilePath": statusPath
         ]
         guard let cfgData = try? JSONSerialization.data(withJSONObject: config),
               let cfgJSON = String(data: cfgData, encoding: .utf8) else {
             return "构造 JIT Worker 配置 JSON 失败"
         }
 
-        let pluginRoot = (resPath as NSString).deletingLastPathComponent
-        let bookmarks = [pluginRoot, resPath, storageRoot, cacheDir]
+        let bookmarks = [ipcDir, pluginRoot, resPath, storageRoot, cacheDir]
 
-        TvboxEmbeddedHost.shared.appendDiagnosticLog("🚀 正在拉起独立 LiveProcess HotSpot 21 真 JIT Worker...")
+        TvboxEmbeddedHost.shared.appendDiagnosticLog("🚀 正在拉起独立 LiveProcess HotSpot 21 真 JIT Worker (nonce=\(nonce))...")
         let pid = hostSpawnWorker(
             dylibPath: workerDylib,
             entrySymbol: "GnoixHeadlessWorkerMain",
@@ -289,14 +373,19 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             jitAbortPath: abortPath
         )
         guard pid > 0 else {
+            let lines = readStatusLines(from: statusPath)
+            dumpStatusTraceToDiagnosticLog(lines, prefix: "📋 Worker 启动失败追踪")
             return "拉起 LiveProcess 子进程失败"
         }
 
-        // 最多等待 18 秒：含端内 JIT 挂载 (1-5s) + HotSpot 21 启动与 TXM 祝福 (1-4s)
-        let deadline = Date().timeIntervalSince1970 + 18.0
+        // 最多等待 25 秒：含端内 JIT 挂载 (1-6s) + HotSpot 21 启动与 TXM 祝福 (1-8s) + HTTP 端口绑定
+        let deadline = Date().timeIntervalSince1970 + 25.0
+        var reportedPort: UInt16? = nil
         while Date().timeIntervalSince1970 < deadline {
             if let abortText = try? String(contentsOfFile: abortPath, encoding: .utf8) {
                 let reason = abortText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lines = readStatusLines(from: statusPath)
+                dumpStatusTraceToDiagnosticLog(lines, prefix: "📋 Worker 中止追踪 (pid=\(pid))")
                 hostTerminateWorker(pid)
                 try? fm.removeItem(atPath: abortPath)
                 if !reason.isEmpty && reason != "1" {
@@ -304,29 +393,54 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
                 }
                 return "端内 JIT 挂载失败（请确认回环 VPN 已连接）"
             }
+
             if !hostIsWorkerAlive(pid) {
-                return "JIT Worker 子进程意外退出"
+                let lines = readStatusLines(from: statusPath)
+                dumpStatusTraceToDiagnosticLog(lines, prefix: "📋 Worker 退出追踪 (pid=\(pid))")
+                let lastStage = compactStageSummary(from: lines)
+                if lastStage.isEmpty {
+                    return "JIT Worker 子进程意外退出"
+                }
+                return "JIT Worker 子进程意外退出（\(lastStage)）"
             }
-            if probeJITHealth(timeout: 0.6) {
-                let url = "http://127.0.0.1:\(Self.preferredPort)"
+
+            if reportedPort == nil, let p = readReadyPort(from: readyPath) {
+                reportedPort = p
+                TvboxEmbeddedHost.shared.appendDiagnosticLog("📡 JIT Worker 已回报监听端口：127.0.0.1:\(p) (pid=\(pid))")
+            }
+
+            let probePort = reportedPort ?? Self.preferredPort
+            if probeJITHealth(port: probePort, timeout: 0.6) {
+                let url = "http://127.0.0.1:\(probePort)"
                 lock.lock()
                 _activeWorkerPID = pid
+                _activeWorkerPort = probePort
                 _activeMode = .hotspotJIT
                 _fallbackReason = ""
                 lock.unlock()
                 saveHostDefaults(baseURL: url)
+                let lines = readStatusLines(from: statusPath)
+                if !lines.isEmpty {
+                    TvboxEmbeddedHost.shared.appendDiagnosticLog("📋 Worker 就绪阶段：\(compactStageSummary(from: lines))")
+                }
                 TvboxEmbeddedHost.shared.appendDiagnosticLog("✅ HotSpot 21 真 JIT Worker 已接管 \(url) (pid=\(pid))")
                 return nil
             }
             Thread.sleep(forTimeInterval: 0.35)
         }
 
+        let lines = readStatusLines(from: statusPath)
+        dumpStatusTraceToDiagnosticLog(lines, prefix: "📋 Worker 超时追踪 (pid=\(pid))")
         hostTerminateWorker(pid)
-        return "等待 JIT Worker 就绪超时（请检查回环 VPN 状态）"
+        let lastStage = compactStageSummary(from: lines)
+        if lastStage.isEmpty {
+            return "等待 JIT Worker 就绪超时（未收到子进程阶段回报）"
+        }
+        return "等待 JIT Worker 就绪超时（最后阶段：\(lastStage)）"
     }
 
-    private func probeJITHealth(timeout: TimeInterval) -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:\(Self.preferredPort)/health") else { return false }
+    private func probeJITHealth(port: UInt16, timeout: TimeInterval) -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         let sema = DispatchSemaphore(value: 0)
@@ -378,11 +492,16 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             let mainBinary = Bundle(for: TvboxWorkerCoordinator.self).executablePath ?? ""
             guard !mainBinary.isEmpty, fm.fileExists(atPath: mainBinary) else { return }
 
+            let ipcDir = self.prepareIPCDirectory()
+            let nonce = String(UUID().uuidString.prefix(8))
+            let statusPath = (ipcDir as NSString).appendingPathComponent("cds_status_\(nonce).log")
+
             let cfg: [String: Any] = [
                 "resourcePath": resPath,
                 "storageRoot": storageRoot,
                 "cacheDir": cacheDir,
-                "archivePath": archivePath
+                "archivePath": archivePath,
+                "statusFilePath": statusPath
             ]
             guard let cfgData = try? JSONSerialization.data(withJSONObject: cfg),
                   let cfgJSON = String(data: cfgData, encoding: .utf8) else { return }
@@ -393,7 +512,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
                 dylibPath: mainBinary,
                 entrySymbol: "GnoixTvboxZeroDumpCDSMain",
                 configJSON: cfgJSON,
-                bookmarkPaths: [pluginRoot, resPath, storageRoot, cacheDir],
+                bookmarkPaths: [ipcDir, pluginRoot, resPath, storageRoot, cacheDir],
                 enableJIT: false,
                 jitAbortPath: nil
             )
@@ -408,7 +527,8 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
     // MARK: - 远程 Worker 指标与健康查询
 
     public func fetchRemoteHealth(completion: @escaping ([String: Any]?) -> Void) {
-        guard let url = URL(string: "http://127.0.0.1:\(Self.preferredPort)/health") else {
+        let port = activeWorkerPort
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else {
             completion(nil)
             return
         }
@@ -426,7 +546,8 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
     }
 
     public func fetchRemoteMetrics(completion: @escaping ([TvboxSourceMetric]) -> Void) {
-        guard let url = URL(string: "http://127.0.0.1:\(Self.preferredPort)/metrics") else {
+        let port = activeWorkerPort
+        guard let url = URL(string: "http://127.0.0.1:\(port)/metrics") else {
             completion([])
             return
         }
