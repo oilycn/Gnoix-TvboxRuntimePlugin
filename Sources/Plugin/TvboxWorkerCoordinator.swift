@@ -11,6 +11,7 @@
 //
 
 import Foundation
+import notify
 
 public enum TvboxActiveEngineMode: String, Sendable {
     case starting = "starting"
@@ -34,9 +35,13 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
     private var _activeMode: TvboxActiveEngineMode = .starting
     private var _activeWorkerPID: Int32 = 0
     private var _activeWorkerPort: UInt16 = 0
+    private var _activeReadyFilePath: String = ""
     private var _fallbackReason: String = ""
     private var _cdsDumpScheduled = false
+    private var _isDumpingCDS = false
     private let workerAuthToken: String = TvboxLoopbackHTTPServer.shared.authToken
+
+    private static let wakeNotificationName = "cn.oily.gnoix.tvbox.worker.wake"
 
     private init() {}
 
@@ -74,6 +79,12 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _fallbackReason
+    }
+
+    public var isDumpingCDS: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isDumpingCDS
     }
 
     public var currentBaseURLString: String? {
@@ -260,11 +271,33 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         let curMode = _activeMode
         let curPID = _activeWorkerPID
         let curPort = _activeWorkerPort > 0 ? _activeWorkerPort : Self.preferredPort
+        let curReadyPath = _activeReadyFilePath
         lock.unlock()
 
         if !forceRestart {
-            if curMode == .hotspotJIT && curPID > 0 && hostIsWorkerAlive(curPID) && probeJITHealth(port: curPort, timeout: 0.6) {
-                return "http://127.0.0.1:\(curPort)"
+            if curMode == .hotspotJIT && curPID > 0 && hostIsWorkerAlive(curPID) {
+                if probeJITHealth(port: curPort, timeout: 0.5) {
+                    return "http://127.0.0.1:\(curPort)"
+                }
+                // iOS 熄屏挂起可能回收子进程监听套接字（errno=9），先发唤醒通知给仍存活的热态 Worker 自愈，避免 30s 冷重启。
+                notify_post(Self.wakeNotificationName)
+                TvboxEmbeddedHost.shared.appendDiagnosticLog("🔔 检测到热态 Worker (pid=\(curPID)) 套接字无响应，尝试唤醒自愈…")
+                for _ in 0..<6 {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    if !hostIsWorkerAlive(curPID) {
+                        break
+                    }
+                    let latestPort = (!curReadyPath.isEmpty ? readReadyPort(from: curReadyPath) : nil) ?? curPort
+                    if probeJITHealth(port: latestPort, timeout: 0.4) {
+                        let url = "http://127.0.0.1:\(latestPort)"
+                        lock.lock()
+                        _activeWorkerPort = latestPort
+                        lock.unlock()
+                        saveHostDefaults(baseURL: url)
+                        TvboxEmbeddedHost.shared.appendDiagnosticLog("♻️ 热态 HotSpot 21 Worker 套接字自愈成功（免重启复用，127.0.0.1:\(latestPort)）")
+                        return url
+                    }
+                }
             }
             if curMode == .zeroFallback && TvboxLoopbackHTTPServer.shared.isRunning {
                 let ok = TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: Self.preferredPort)
@@ -283,6 +316,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             lock.lock()
             _activeWorkerPID = 0
             _activeWorkerPort = 0
+            _activeReadyFilePath = ""
             _activeMode = .starting
             _fallbackReason = ""
             lock.unlock()
@@ -298,6 +332,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             lock.lock()
             _activeWorkerPID = 0
             _activeWorkerPort = 0
+            _activeReadyFilePath = ""
             _activeMode = .zeroFallback
             _fallbackReason = reason
             lock.unlock()
@@ -354,6 +389,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             "cacheDir": workerLogsDir,
             "port": Int(Self.preferredPort),
             "authToken": workerAuthToken,
+            "autoPrewarm": TvboxEmbeddedHost.shared.autoPrewarmEnabled,
             "readyFilePath": readyPath,
             "statusFilePath": statusPath
         ]
@@ -416,6 +452,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
                 lock.lock()
                 _activeWorkerPID = pid
                 _activeWorkerPort = probePort
+                _activeReadyFilePath = readyPath
                 _activeMode = .hotspotJIT
                 _fallbackReason = ""
                 lock.unlock()
@@ -425,6 +462,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
                     TvboxEmbeddedHost.shared.appendDiagnosticLog("📋 Worker 就绪阶段：\(compactStageSummary(from: lines))")
                 }
                 TvboxEmbeddedHost.shared.appendDiagnosticLog("✅ HotSpot 21 真 JIT Worker 已接管 \(url) (pid=\(pid))")
+                scheduleHotSpotCDSDumpIfNeeded()
                 return nil
             }
             Thread.sleep(forTimeInterval: 0.35)
@@ -460,6 +498,117 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         task.resume()
         _ = sema.wait(timeout: .now() + timeout + 0.3)
         return ok
+    }
+
+    /// HotSpot 21 模式下借用独立短命 LiveProcess 后台一次性生成 AppCDS .jsa 归档（主 Worker 已脱离 TXM 调试器，互不冲突）。
+    private func scheduleHotSpotCDSDumpIfNeeded() {
+        guard isHostWorkerSupported, canHostEnableInAppJIT else { return }
+        lock.lock()
+        if _cdsDumpScheduled {
+            lock.unlock()
+            return
+        }
+        _cdsDumpScheduled = true
+        lock.unlock()
+
+        lifecycleQueue.asyncAfter(deadline: .now() + 12.0) { [weak self] in
+            guard let self, self.activeMode == .hotspotJIT, self.canHostEnableInAppJIT else { return }
+            self.fetchRemoteHealth { [weak self] health in
+                guard let self, self.activeMode == .hotspotJIT else { return }
+                let detail = health?["javaDetail"] as? [String: Any]
+                let heapMB = (detail?["heapLimitMB"] as? NSNumber)?.uint64Value ?? TvboxEmbeddedHost.shared.heapLimitMB
+                guard heapMB >= 128 else { return }
+
+                let fm = FileManager.default
+                let resPath = TvboxEmbeddedHost.shared.resourcePath
+                let storageRoot = TvboxEmbeddedHost.shared.storageRoot.path
+                let workerLogsDir = TvboxEmbeddedHost.shared.workerLogsDir.path
+                try? fm.createDirectory(atPath: workerLogsDir, withIntermediateDirectories: true)
+                let cdsDir = (storageRoot as NSString).appendingPathComponent("cds")
+                try? fm.createDirectory(atPath: cdsDir, withIntermediateDirectories: true)
+                let archivePath = (cdsDir as NSString).appendingPathComponent("hotspot21-\(heapMB)m.jsa")
+
+                let hostJarPath = (resPath as NSString).appendingPathComponent("JavaHost/host.jar")
+                let libJvmPath = (resPath as NSString).appendingPathComponent("HotSpot21/lib/server/libjvm.dylib")
+                if let archiveAttrs = try? fm.attributesOfItem(atPath: archivePath),
+                   let archiveSize = (archiveAttrs[.size] as? NSNumber)?.int64Value,
+                   archiveSize > 1024 * 1024,
+                   let archiveMtime = archiveAttrs[.modificationDate] as? Date {
+                    let jarMtime = (try? fm.attributesOfItem(atPath: hostJarPath)[.modificationDate] as? Date) ?? .distantPast
+                    let jvmMtime = (try? fm.attributesOfItem(atPath: libJvmPath)[.modificationDate] as? Date) ?? .distantPast
+                    if archiveMtime >= jarMtime && archiveMtime >= jvmMtime {
+                        return
+                    }
+                }
+
+                let workerDylib = (resPath as NSString).appendingPathComponent("HotSpot21/libTvboxJITWorker.dylib")
+                guard fm.fileExists(atPath: workerDylib) else { return }
+
+                let ipcDir = self.prepareIPCDirectory()
+                let nonce = String(UUID().uuidString.prefix(8))
+                let abortPath = (ipcDir as NSString).appendingPathComponent("cds_abort_\(nonce).flag")
+                let statusPath = (ipcDir as NSString).appendingPathComponent("cds_hs_status_\(nonce).log")
+
+                let cfg: [String: Any] = [
+                    "resourcePath": resPath,
+                    "storageRoot": storageRoot,
+                    "cacheDir": workerLogsDir,
+                    "archivePath": archivePath,
+                    "statusFilePath": statusPath
+                ]
+                guard let cfgData = try? JSONSerialization.data(withJSONObject: cfg),
+                      let cfgJSON = String(data: cfgData, encoding: .utf8) else { return }
+
+                self.lock.lock()
+                self._isDumpingCDS = true
+                self.lock.unlock()
+
+                TvboxEmbeddedHost.shared.appendDiagnosticLog("📦 [CDS] 正在后台生成 HotSpot 21 AppCDS 归档：\(URL(fileURLWithPath: archivePath).lastPathComponent)")
+                let pluginRoot = (resPath as NSString).deletingLastPathComponent
+                let pid = self.hostSpawnWorker(
+                    dylibPath: workerDylib,
+                    entrySymbol: "GnoixTvboxHotSpotDumpCDSMain",
+                    configJSON: cfgJSON,
+                    bookmarkPaths: [ipcDir, pluginRoot, resPath, storageRoot, workerLogsDir],
+                    enableJIT: true,
+                    jitAbortPath: abortPath
+                )
+                guard pid > 0 else {
+                    self.lock.lock()
+                    self._isDumpingCDS = false
+                    self.lock.unlock()
+                    TvboxEmbeddedHost.shared.appendDiagnosticLog("⚠️ [CDS] 拉起 HotSpot 21 CDS 生成子进程失败")
+                    return
+                }
+
+                self.lifecycleQueue.async {
+                    defer {
+                        self.lock.lock()
+                        self._isDumpingCDS = false
+                        self.lock.unlock()
+                    }
+                    let deadline = Date().timeIntervalSince1970 + 45.0
+                    while Date().timeIntervalSince1970 < deadline {
+                        if !self.hostIsWorkerAlive(pid) {
+                            break
+                        }
+                        Thread.sleep(forTimeInterval: 0.5)
+                    }
+                    if self.hostIsWorkerAlive(pid) {
+                        self.hostTerminateWorker(pid)
+                    }
+                    if let attrs = try? fm.attributesOfItem(atPath: archivePath),
+                       let size = (attrs[.size] as? NSNumber)?.int64Value,
+                       size > 1024 * 1024 {
+                        let mb = Double(size) / (1024.0 * 1024.0)
+                        TvboxEmbeddedHost.shared.appendDiagnosticLog(String(format: "✅ [CDS] HotSpot 21 共享归档生成完成（%.1f MB，下次重启引擎生效）", mb))
+                    } else {
+                        let lines = self.readStatusLines(from: statusPath)
+                        self.dumpStatusTraceToDiagnosticLog(lines, prefix: "⚠️ [CDS] HotSpot 21 共享归档未生成")
+                    }
+                }
+            }
+        }
     }
 
     /// Zero 模式下借用短命 LiveProcess 后台一次性生成 AppCDS .jsa 归档，不阻塞宿主、不影响当前播放。
@@ -593,6 +742,42 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         req.setValue("Bearer \(workerAuthToken)", forHTTPHeaderField: "Authorization")
         URLSession.shared.dataTask(with: req) { _, _, _ in
             completion?()
+        }.resume()
+    }
+
+    public func triggerRemoteWarm(completion: ((Bool) -> Void)? = nil) {
+        let port = activeWorkerPort
+        guard let url = URL(string: "http://127.0.0.1:\(port)/warm") else {
+            completion?(false)
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3
+        req.setValue("Bearer \(workerAuthToken)", forHTTPHeaderField: "Authorization")
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                completion?(false)
+                return
+            }
+            completion?((obj["warming"] as? Bool) ?? false)
+        }.resume()
+    }
+
+    public func triggerRemoteTrim(completion: ((Bool) -> Void)? = nil) {
+        let port = activeWorkerPort
+        guard let url = URL(string: "http://127.0.0.1:\(port)/trim") else {
+            completion?(false)
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 3
+        req.setValue("Bearer \(workerAuthToken)", forHTTPHeaderField: "Authorization")
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            completion?(ok)
         }.resume()
     }
 }

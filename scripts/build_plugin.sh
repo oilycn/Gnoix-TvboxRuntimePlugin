@@ -435,6 +435,10 @@ PY
     echo "❌ libTvboxJITWorker.dylib 缺少 _GnoixHeadlessWorkerMain 入口符号！" >&2
     exit 1
   fi
+  if ! nm -gU "$HOTSPOT_DST/libTvboxJITWorker.dylib" | grep -q " _GnoixTvboxHotSpotDumpCDSMain$"; then
+    echo "❌ libTvboxJITWorker.dylib 缺少 _GnoixTvboxHotSpotDumpCDSMain 入口符号！" >&2
+    exit 1
+  fi
   echo "  ✅ 已生成 HotSpot21/libTvboxJITWorker.dylib"
 else
   echo "ℹ️  未找到 $HOTSPOT_SRC/lib/server/libjvm.dylib，跳过 HotSpot 21 Worker 打包（仅输出 Zero 免 JIT 模式）"

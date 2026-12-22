@@ -556,9 +556,172 @@ const char *TVAppleRuntimeVMName(void) {
 }
 
 bool TVAppleRuntimeDumpCDS(const char *resourcePath, const char *archivePath) {
-    (void)resourcePath;
-    (void)archivePath;
-    return false;
+    @autoreleasepool {
+        if (!resourcePath || !archivePath || archivePath[0] == '\0') return false;
+        if (!g_jitEnabled) {
+            runtimeLog(@"⚠️ [CDS] 当前子进程未启用 JIT，跳过 HotSpot 21 AppCDS 生成");
+            return false;
+        }
+        NSString *root = @(resourcePath);
+        NSString *targetPath = @(archivePath);
+        NSString *hotspotDir = [root stringByAppendingPathComponent:@"HotSpot21"];
+        const char *stagedHSC = getenv("GNOIX_WORKER_HOTSPOT_DIR");
+        if (stagedHSC && stagedHSC[0] != '\0') {
+            NSString *stagedHS = @(stagedHSC);
+            if ([[NSFileManager defaultManager] fileExistsAtPath:[stagedHS stringByAppendingPathComponent:@"lib/server/libjvm.dylib"]]) {
+                hotspotDir = stagedHS;
+            }
+        }
+        NSString *host = [root stringByAppendingPathComponent:@"JavaHost"];
+        NSString *bindingsJar = [host stringByAppendingPathComponent:@"apple-bindings.jar"];
+        NSString *hostJar = [host stringByAppendingPathComponent:@"host.jar"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:bindingsJar] || ![fm fileExistsAtPath:hostJar] ||
+            ![fm fileExistsAtPath:[hotspotDir stringByAppendingPathComponent:@"lib/server/libjvm.dylib"]]) {
+            runtimeLog(@"⚠️ [CDS] 缺少 HotSpot21 或 JavaHost 资源，无法生成归档");
+            return false;
+        }
+
+        pthread_mutex_lock(&startLock);
+        bool loaded = loadHotSpotAndBridgesLocked(hotspotDir);
+        pthread_mutex_unlock(&startLock);
+        if (!loaded || !createJavaVMFn) {
+            runtimeLog(@"⚠️ [CDS] 加载 HotSpot21 libjvm.dylib 失败");
+            return false;
+        }
+
+        setenv("JAVA_HOME", hotspotDir.fileSystemRepresentation, 1);
+        [fm createDirectoryAtPath:[targetPath stringByDeletingLastPathComponent]
+      withIntermediateDirectories:YES
+                       attributes:nil
+                            error:NULL];
+        [fm removeItemAtPath:targetPath error:NULL];
+
+        unsigned long long megabytes = fittedHeap(heapLimit());
+        if (megabytes == 0) {
+            runtimeLog(@"⚠️ [CDS] 可用连续地址空间不足");
+            return false;
+        }
+
+        NSString *classpath = [NSString stringWithFormat:@"%@:%@", bindingsJar, hostJar];
+        NSArray<NSString *> *libFiles = [[fm contentsOfDirectoryAtPath:[host stringByAppendingPathComponent:@"lib"] error:NULL]
+                                         sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *file in libFiles) {
+            if ([file.pathExtension isEqualToString:@"jar"]) {
+                classpath = [classpath stringByAppendingFormat:@":%@/lib/%@", host, file];
+            }
+        }
+
+        runtimeLog(@"📦 [CDS] 开始为 HotSpot 21 生成共享归档：%@ (-Xmx%lluM, TXM=%d)",
+                   targetPath.lastPathComponent, megabytes, g_hasTXM ? 1 : 0);
+
+        NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithArray:@[
+            [NSString stringWithFormat:@"-Xmx%llum", megabytes],
+            @"-Xms32m",
+            @"-Xss2m",
+            @"-XX:ReservedCodeCacheSize=64m",
+            @"-XX:+TieredCompilation",
+            @"-XX:CompressedClassSpaceSize=128m",
+            [NSString stringWithFormat:@"-XX:MaxMetaspaceSize=%um", megabytes >= 512 ? 320u : 256u],
+            @"-XX:+UseG1GC",
+            @"-XX:+DisableAttachMechanism",
+            @"-Xrs",
+            @"-Xshare:dump",
+            [@"-XX:SharedArchiveFile=" stringByAppendingString:targetPath],
+            [@"-Djava.home=" stringByAppendingString:hotspotDir],
+            [@"-Djava.library.path=" stringByAppendingFormat:@"%@/lib:%@", hotspotDir, hotspotDir],
+            [@"-Djava.class.path=" stringByAppendingString:classpath],
+            [@"-Djava.io.tmpdir=" stringByAppendingString:NSTemporaryDirectory()]
+        ]];
+        NSString *classlistPath = [hotspotDir stringByAppendingPathComponent:@"lib/classlist"];
+        if ([fm fileExistsAtPath:classlistPath]) {
+            [arguments addObject:[@"-XX:SharedClassListFile=" stringByAppendingString:classlistPath]];
+        }
+        if (g_hasTXM) {
+            [arguments addObject:@"-XX:+MirrorMappedCodeCache"];
+        }
+
+        // 仅安装 abortHook，不安装 exitHook，以便 HotSpot -Xshare:dump 完成后 vm_exit(0) 正常退出。
+        NSUInteger argCount = arguments.count;
+        JavaVMOption *options = calloc(argCount + 1, sizeof(JavaVMOption));
+        if (!options) return false;
+        for (NSUInteger i = 0; i < argCount; i++) {
+            options[i].optionString = (char *)arguments[i].UTF8String;
+            options[i].extraInfo = NULL;
+        }
+        options[argCount] = (JavaVMOption){.optionString = "abort", .extraInfo = (void *)abortHook};
+
+        JavaVMInitArgs init = {
+            .version = JNI_VERSION_1_8,
+            .nOptions = (jint)(argCount + 1),
+            .options = options,
+            .ignoreUnrecognized = JNI_TRUE
+        };
+        JavaVM *dumpVM = NULL;
+        JNIEnv *dumpEnv = NULL;
+        jint status = createJavaVMFn(&dumpVM, (void **)&dumpEnv, &init);
+        free(options);
+
+        NSDictionary *attrs = [fm attributesOfItemAtPath:targetPath error:NULL];
+        if (attrs && [attrs fileSize] > 1024 * 1024) {
+            runtimeLog(@"✅ [CDS] HotSpot 21 共享归档生成成功（%llu bytes）", (unsigned long long)[attrs fileSize]);
+            return true;
+        }
+        runtimeLog(@"⚠️ [CDS] HotSpot 21 共享归档生成失败（status=%d）", (int)status);
+        return false;
+    }
+}
+
+static void hsCdsAppendStatus(NSString *statusPath, NSString *stage) {
+    if (![statusPath isKindOfClass:[NSString class]] || statusPath.length == 0 || !stage) return;
+    NSString *line = [NSString stringWithFormat:@"[%.3f] %@\n", [[NSDate date] timeIntervalSince1970], stage];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+    int fd = open(statusPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        (void)write(fd, data.bytes, data.length);
+        close(fd);
+    }
+}
+
+/// 供独立无界面 LiveProcess 子进程调用的一次性 HotSpot 21 AppCDS 生成入口（零 GnoixPluginKit 依赖）。
+__attribute__((visibility("default")))
+int GnoixTvboxHotSpotDumpCDSMain(const char *configJSON, int jitEnabled, int hasTXM) {
+    @autoreleasepool {
+        if (!configJSON) return 1;
+        NSData *data = [[NSString stringWithUTF8String:configJSON] dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *cfg = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        NSString *resPath = cfg[@"resourcePath"];
+        NSString *storageRoot = cfg[@"storageRoot"];
+        NSString *cacheDir = cfg[@"cacheDir"];
+        NSString *archivePath = cfg[@"archivePath"];
+        NSString *statusPath = cfg[@"statusFilePath"];
+        if (storageRoot.length > 0 || cacheDir.length > 0) {
+            TVAppleRuntimeSetStoragePaths(storageRoot.UTF8String, cacheDir.UTF8String);
+        }
+        TVAppleRuntimeConfigureJIT(jitEnabled, hasTXM);
+        if (resPath.length == 0 || archivePath.length == 0) {
+            hsCdsAppendStatus(statusPath, @"cds_dump_invalid_args");
+            return 2;
+        }
+        if (jitEnabled == 0) {
+            hsCdsAppendStatus(statusPath, @"cds_dump_no_jit");
+            return 4;
+        }
+        hsCdsAppendStatus(statusPath, @"cds_dump_begin");
+        __block bool ok = false;
+        dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+        NSThread *thread = [[NSThread alloc] initWithBlock:^{
+            ok = TVAppleRuntimeDumpCDS(resPath.UTF8String, archivePath.UTF8String);
+            dispatch_semaphore_signal(sema);
+        }];
+        thread.name = @"tvbox-hs-cds-dump";
+        thread.stackSize = 8 * 1024 * 1024;
+        [thread start];
+        dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
+        hsCdsAppendStatus(statusPath, ok ? @"cds_dump_ok" : @"cds_dump_failed");
+        return ok ? 0 : 3;
+    }
 }
 
 static char *ensureRuntimeLocked(const char *resourcePath, JNIEnv **outEnv) {
@@ -664,9 +827,19 @@ static char *ensureRuntimeLocked(const char *resourcePath, JNIEnv **outEnv) {
                          stringByAppendingPathComponent:[NSString stringWithFormat:@"hotspot21-%llum.jsa", megabytes]];
     NSDictionary *cdsAttrs = [fm attributesOfItemAtPath:cdsPath error:NULL];
     if (cdsAttrs && [cdsAttrs fileSize] > 1024 * 1024) {
-        [arguments addObject:@"-Xshare:auto"];
-        [arguments addObject:[@"-XX:SharedArchiveFile=" stringByAppendingString:cdsPath]];
-        usingCDS = YES;
+        NSDate *cdsMtime = cdsAttrs[NSFileModificationDate];
+        NSDate *jarMtime = [fm attributesOfItemAtPath:hostJar error:NULL][NSFileModificationDate];
+        NSDate *jvmMtime = [fm attributesOfItemAtPath:[hotspotDir stringByAppendingPathComponent:@"lib/server/libjvm.dylib"] error:NULL][NSFileModificationDate];
+        BOOL fresh = YES;
+        if (cdsMtime && jarMtime && [cdsMtime compare:jarMtime] == NSOrderedAscending) fresh = NO;
+        if (cdsMtime && jvmMtime && [cdsMtime compare:jvmMtime] == NSOrderedAscending) fresh = NO;
+        if (fresh) {
+            [arguments addObject:@"-Xshare:auto"];
+            [arguments addObject:[@"-XX:SharedArchiveFile=" stringByAppendingString:cdsPath]];
+            usingCDS = YES;
+        } else {
+            runtimeLog(@"ℹ️ 检测到旧版 HotSpot 21 AppCDS 归档已过期，本次跳过并等待后台重新生成");
+        }
     }
 
     NSUInteger argCount = arguments.count;

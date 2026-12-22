@@ -16,7 +16,7 @@ import UIKit
 private final class TvboxRuntimeModule: GnoixModule {
     static let descriptor = GnoixModuleDescriptor(
         id: GnoixTvboxRuntimePluginEntry.capabilityID,
-        title: "TVBox 运行时",
+        title: "影核",
         iconSystemName: "cpu",
         order: 990,
         version: TvboxEmbeddedHost.serviceVersion
@@ -67,7 +67,7 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
             )
         )
 
-        // 首次安装默认隐藏底栏 Tab，只保留「设置 → TVBox 本地运行时」入口；尊重用户后续手动取消隐藏。
+        // 首次安装默认隐藏底栏 Tab，只保留「设置 → 影核」入口；尊重用户后续手动取消隐藏。
         if !UserDefaults.standard.bool(forKey: didHideDefaultTabKey) {
             UserDefaults.standard.set(true, forKey: didHideDefaultTabKey)
             UserPreferencesManager.shared.setTabHidden(true, for: .module(capabilityID))
@@ -84,7 +84,7 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
             ModuleSettingsEntry(
                 id: "tvbox-runtime.settings",
                 moduleID: capabilityID,
-                title: "TVBox 本地运行时",
+                title: "影核",
                 iconSystemName: "cpu",
                 tintColor: .indigo,
                 badgeCount: nil,

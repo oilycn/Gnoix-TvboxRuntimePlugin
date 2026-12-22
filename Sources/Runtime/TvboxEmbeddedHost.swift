@@ -145,20 +145,37 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.1.3"
+        return "1.1.4"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
+    private var workerAutoPrewarmOverride: Bool?
 
-    /// 启动插件后是否在后台静默预热 OpenJDK Zero 与本地已缓存 JAR 的热点类（默认开启）。
+    /// Worker 子进程同步宿主侧预热开关（不共享 UserDefaults）。
+    public func configureWorkerPrewarm(enabled: Bool) {
+        stateLock.lock()
+        workerAutoPrewarmOverride = enabled
+        stateLock.unlock()
+    }
+
+    /// 启动插件后是否在后台静默预热 JVM 与本地已缓存 JAR 的热点源（默认开启）。
     public var autoPrewarmEnabled: Bool {
         get {
+            stateLock.lock()
+            let overrideVal = workerAutoPrewarmOverride
+            stateLock.unlock()
+            if let overrideVal {
+                return overrideVal
+            }
             if UserDefaults.standard.object(forKey: Self.autoPrewarmDefaultsKey) == nil {
                 return true
             }
             return UserDefaults.standard.bool(forKey: Self.autoPrewarmDefaultsKey)
         }
         set {
+            stateLock.lock()
+            workerAutoPrewarmOverride = nil
+            stateLock.unlock()
             UserDefaults.standard.set(newValue, forKey: Self.autoPrewarmDefaultsKey)
         }
     }
@@ -554,7 +571,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         let tmpDir = fm.temporaryDirectory.path
         if let items = try? fm.contentsOfDirectory(atPath: tmpDir) {
             let tmpCutoff = Date().addingTimeInterval(-3600)
-            for name in items where name.hasPrefix("TvboxRuntime_Logs_") && name.hasSuffix(".txt") {
+            for name in items where (name.hasPrefix("TvboxRuntime_Logs_") || name.hasPrefix("YingHe_Logs_")) && name.hasSuffix(".txt") {
                 let full = (tmpDir as NSString).appendingPathComponent(name)
                 if let attrs = try? fm.attributesOfItem(atPath: full),
                    let mtime = attrs[.modificationDate] as? Date,
@@ -626,7 +643,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         let snap = snapshot()
         let timestamp = Int(Date().timeIntervalSince1970)
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("TvboxRuntime_Logs_\(timestamp).txt")
+            .appendingPathComponent("YingHe_Logs_\(timestamp).txt")
 
         let detail = remoteHealth?["javaDetail"] as? [String: Any]
         let queueDict = remoteHealth?["queue"] as? [String: Any]
@@ -641,7 +658,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         let effectiveMetrics = (remoteMetrics?.isEmpty == false ? remoteMetrics! : snap.metrics)
 
         var lines: [String] = []
-        lines.append("=== TVBox 本地运行时诊断报告 ===")
+        lines.append("=== 影核诊断报告 ===")
         lines.append("导出时间：\(ISO8601DateFormatter().string(from: Date()))")
         lines.append("插件版本：\(Self.serviceVersion) | runtime-version：\(snap.runtimeVersion)")
         if let activeEngineDescription, !activeEngineDescription.isEmpty {
@@ -1010,7 +1027,19 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     // MARK: - 对外 /t4 执行入口（含缓存、并发合并、限流）
 
-    public func handleT4(query: [String: String], publicBase: String, token: String) -> (status: Int, body: Data) {
+    private func hasNoOtherWaiters(cacheKey: String) -> Bool {
+        cacheLock.lock()
+        let empty = (inflightWaiters[cacheKey]?.isEmpty ?? true)
+        cacheLock.unlock()
+        return empty
+    }
+
+    public func handleT4(
+        query: [String: String],
+        publicBase: String,
+        token: String,
+        isClientCancelled: (() -> Bool)? = nil
+    ) -> (status: Int, body: Data) {
         let cacheKey = Self.responseCacheKey(query: query, publicBase: publicBase)
 
         while true {
@@ -1034,11 +1063,39 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
                 let api = (query["api"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let waitTimeout = effectiveTimeout(for: query, api: api)
-                let result = waiter.semaphore.wait(timeout: .now() + waitTimeout)
+                let waitDeadline = Date().timeIntervalSince1970 + waitTimeout
+                var result: DispatchTimeoutResult = .timedOut
+                var waiterCancelled = false
+                while true {
+                    let remaining = waitDeadline - Date().timeIntervalSince1970
+                    if remaining <= 0 {
+                        result = .timedOut
+                        break
+                    }
+                    let slice = min(0.25, remaining)
+                    if waiter.semaphore.wait(timeout: .now() + slice) == .success {
+                        result = .success
+                        break
+                    }
+                    if isClientCancelled?() == true {
+                        waiterCancelled = true
+                        break
+                    }
+                }
+
+                if waiterCancelled {
+                    cacheLock.lock()
+                    inflightWaiters[cacheKey]?.removeAll { $0 === waiter }
+                    cacheLock.unlock()
+                }
 
                 stateLock.lock()
                 queueStats.waiting = max(0, queueStats.waiting - 1)
                 stateLock.unlock()
+
+                if waiterCancelled {
+                    return (499, Data())
+                }
 
                 if result == .timedOut {
                     return (504, Self.jsonData(["error": "相同请求仍在执行，请稍后重试"]))
@@ -1060,25 +1117,66 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         queueStats.waiting += 1
         stateLock.unlock()
 
-        concurrencySemaphore.wait()
+        var cancelledWhileQueued = false
+        while true {
+            if concurrencySemaphore.wait(timeout: .now() + 0.25) == .success {
+                break
+            }
+            if isClientCancelled?() == true && hasNoOtherWaiters(cacheKey: cacheKey) {
+                cancelledWhileQueued = true
+                break
+            }
+        }
+
+        if cancelledWhileQueued {
+            stateLock.lock()
+            queueStats.waiting = max(0, queueStats.waiting - 1)
+            stateLock.unlock()
+            cacheLock.lock()
+            let waiters = inflightWaiters.removeValue(forKey: cacheKey) ?? []
+            cacheLock.unlock()
+            for waiter in waiters { waiter.semaphore.signal() }
+            return (499, Data())
+        }
 
         stateLock.lock()
         queueStats.waiting = max(0, queueStats.waiting - 1)
         queueStats.active += 1
         stateLock.unlock()
 
-        let (status, body) = executeSpiderRequest(query: query, publicBase: publicBase, token: token)
+        let shouldCancel: (() -> Bool)? = isClientCancelled.map { check in
+            { [weak self] in
+                guard let self else { return false }
+                return check() && self.hasNoOtherWaiters(cacheKey: cacheKey)
+            }
+        }
+        let (status, body) = executeSpiderRequest(
+            query: query,
+            publicBase: publicBase,
+            token: token,
+            shouldCancel: shouldCancel
+        )
 
         stateLock.lock()
         queueStats.active = max(0, queueStats.active - 1)
-        if (200..<300).contains(status) {
-            queueStats.completed += 1
-        } else {
-            queueStats.failed += 1
+        if status != 499 {
+            if (200..<300).contains(status) {
+                queueStats.completed += 1
+            } else {
+                queueStats.failed += 1
+            }
         }
         stateLock.unlock()
 
         concurrencySemaphore.signal()
+
+        if status == 499 {
+            cacheLock.lock()
+            let waiters = inflightWaiters.removeValue(forKey: cacheKey) ?? []
+            cacheLock.unlock()
+            for waiter in waiters { waiter.semaphore.signal() }
+            return (499, Data())
+        }
 
         let ttl = Self.responseTTL(query: query)
         let shouldNegativeCacheBroken: Bool = {
@@ -1398,14 +1496,49 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return true
     }
 
-    private func runWarm() {
-        guard isAvailable else { return }
+    /// HotSpot 21 Worker 就绪后在后台静默预热最近使用的 1 个本地已缓存 JAR 源（绝不发起网络下载）。
+    public func prewarmRecentRuntimeAsync(delay: TimeInterval = 0.8, publicBase: String, token: String) {
+        guard isAvailable, !jvmFailed, autoPrewarmEnabled else { return }
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, delay)) { [weak self] in
+            guard let self, self.isAvailable, !self.jvmFailed, self.autoPrewarmEnabled, self.isQueueIdle() else {
+                return
+            }
+            let recent = self.sortedRecentSources()
+            guard let target = recent.first(where: { entry in
+                let rawSpider = (entry["spider"] ?? entry["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let api = (entry["api"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return !rawSpider.isEmpty && api.hasPrefix("csp_") && self.existingCachedJarURL(raw: rawSpider) != nil
+            }) else {
+                return
+            }
+            let key = (target["key"] ?? target["api"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let api = (target["api"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            self.log("🔥 后台预热最近常用源运行时：key=\(key) api=\(api)")
+            var homeQuery = target
+            homeQuery.removeValue(forKey: "lastUsed")
+            homeQuery["pg"] = "1"
+            let _ = self.handleT4(query: homeQuery, publicBase: publicBase, token: token)
+        }
+    }
+
+    private func sortedRecentSources() -> [[String: String]] {
         guard let data = try? Data(contentsOf: sourcesFile),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] else {
-            return
+            return []
         }
-        let entries = Array(dict.values.suffix(2))
-        for entry in entries {
+        return dict.values.sorted { lhs, rhs in
+            let l = Int(lhs["lastUsed"] ?? "0") ?? 0
+            let r = Int(rhs["lastUsed"] ?? "0") ?? 0
+            return l > r
+        }
+    }
+
+    private func runWarm() {
+        guard isAvailable else { return }
+        let entries = Array(sortedRecentSources().prefix(2))
+        for var entry in entries {
+            entry.removeValue(forKey: "lastUsed")
             guard waitIdle(seconds: 20) else { continue }
             var homeQuery = entry
             homeQuery["pg"] = "1"
@@ -1438,7 +1571,18 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     // MARK: - 单次请求执行
 
-    private func executeSpiderRequest(query: [String: String], publicBase: String, token: String) -> (status: Int, body: Data) {
+    private enum NativeInvokeResult {
+        case response(String)
+        case timedOut
+        case cancelled
+    }
+
+    private func executeSpiderRequest(
+        query: [String: String],
+        publicBase: String,
+        token: String,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> (status: Int, body: Data) {
         let started = Date().timeIntervalSince1970
         guard isAvailable else {
             let err = "本机 TVBox 运行时缺少 AppleRuntime 资源（JavaHost 或 lib/lib/modules）"
@@ -1528,7 +1672,15 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
                 return (500, Self.jsonData(["error": "构造运行时请求 JSON 失败"]))
             }
 
-            guard let rawResponse = invokeNative(json: payloadJSON, requestID: requestID, timeout: timeout) else {
+            let invokeResult = invokeNative(json: payloadJSON, requestID: requestID, timeout: timeout, shouldCancel: shouldCancel)
+            let rawResponse: String
+            switch invokeResult {
+            case .response(let text):
+                rawResponse = text
+            case .cancelled:
+                log("🛑 客户端已断开，已主动取消请求 [\(action)] key=\(sourceLabel) id=\(requestID.prefix(8))")
+                return (499, Data())
+            case .timedOut:
                 let msg = "插件请求超时（\(Int(timeout))s）"
                 log("⏱ 请求超时 [\(action)] key=\(sourceLabel) api=\(api) id=\(requestID.prefix(8))")
                 recordMetric(query: query, success: false, elapsed: Date().timeIntervalSince1970 - started, error: msg)
@@ -1624,7 +1776,12 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return (200, outData)
     }
 
-    private func invokeNative(json: String, requestID: String, timeout: TimeInterval) -> String? {
+    private func invokeNative(
+        json: String,
+        requestID: String,
+        timeout: TimeInterval,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> NativeInvokeResult {
         let done = DispatchSemaphore(value: 0)
         var response: String?
         let resources = resourcePath
@@ -1641,18 +1798,36 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             done.signal()
         }
 
-        if done.wait(timeout: .now() + timeout) == .timedOut {
-            let cancelJSON = "{\"command\":\"cancel\",\"request\":\"\(requestID)\"}"
-            TvboxLargeStackRunner.runAsync(name: "tvbox-cancel-\(requestID.prefix(8))") {
-                resources.withCString { resPtr in
-                    cancelJSON.withCString { cmdPtr in
-                        if let ptr = nativeRuntimeRequest(resPtr, cmdPtr) { free(ptr) }
-                    }
+        let deadline = Date().timeIntervalSince1970 + timeout
+        while true {
+            let remaining = deadline - Date().timeIntervalSince1970
+            if remaining <= 0 {
+                sendCancelCommand(requestID: requestID, resources: resources)
+                return .timedOut
+            }
+            let slice = min(0.25, remaining)
+            if done.wait(timeout: .now() + slice) == .success {
+                if let response {
+                    return .response(response)
+                }
+                return .timedOut
+            }
+            if shouldCancel?() == true {
+                sendCancelCommand(requestID: requestID, resources: resources)
+                return .cancelled
+            }
+        }
+    }
+
+    private func sendCancelCommand(requestID: String, resources: String) {
+        let cancelJSON = "{\"command\":\"cancel\",\"request\":\"\(requestID)\"}"
+        TvboxLargeStackRunner.runAsync(name: "tvbox-cancel-\(requestID.prefix(8))") {
+            resources.withCString { resPtr in
+                cancelJSON.withCString { cmdPtr in
+                    if let ptr = nativeRuntimeRequest(resPtr, cmdPtr) { free(ptr) }
                 }
             }
-            return nil
         }
-        return response
     }
 
     private static func timeoutKey(api: String, query: [String: String]) -> String {
@@ -1940,10 +2115,14 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             "spider": spider,
             "api": api,
             "key": (query["key"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-            "ext": (query["ext"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            "ext": (query["ext"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            "lastUsed": String(Int(now))
         ]
-        while dataDict.count > 6, let firstKey = dataDict.keys.sorted().first {
-            dataDict.removeValue(forKey: firstKey)
+        while dataDict.count > 6,
+              let oldestKey = dataDict.min(by: {
+                  (Int($0.value["lastUsed"] ?? "0") ?? 0) < (Int($1.value["lastUsed"] ?? "0") ?? 0)
+              })?.key {
+            dataDict.removeValue(forKey: oldestKey)
         }
         if let out = try? JSONSerialization.data(withJSONObject: dataDict) {
             let temp = sourcesFile.appendingPathExtension("tmp")
@@ -1956,8 +2135,13 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     // MARK: - 工具方法
 
     private static func responseCacheKey(query: [String: String], publicBase: String) -> String {
-        let fields = ["api", "key", "ext", "spider", "ac", "t", "pg", "wd", "ids", "play", "flag"]
-        let raw = fields.map { "\($0)=\(query[$0] ?? "")" }.joined(separator: "|") + "|base=\(publicBase)"
+        let spider = (query["spider"] ?? query["jar"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasPagedAction = !(query["wd"] ?? "").isEmpty || !(query["t"] ?? "").isEmpty
+        let rawPg = (query["pg"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedPg = (hasPagedAction && rawPg.isEmpty) ? "1" : rawPg
+        let fields = ["api", "key", "ext", "ac", "t", "wd", "ids", "play", "flag"]
+        let raw = fields.map { "\($0)=\(query[$0] ?? "")" }.joined(separator: "|")
+            + "|spider=\(spider)|pg=\(normalizedPg)|base=\(publicBase)"
         return sha256Hex(raw)
     }
 

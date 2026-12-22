@@ -27,10 +27,13 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
     private var _port: UInt16 = 0
     private var _baseURLString: String?
     private var running = false
+    private var manuallyStopped = false
     private var generation: UInt64 = 0
     private var preferredPort: UInt16 = 9981
+    private var onRebound: ((UInt16) -> Void)?
     private let acceptQueue = DispatchQueue(label: "tvbox.http.accept", qos: .userInitiated)
     private let clientQueue = DispatchQueue(label: "tvbox.http.client", qos: .userInitiated, attributes: .concurrent)
+    private let recoveryQueue = DispatchQueue(label: "tvbox.http.recovery", qos: .userInitiated)
 
     public var port: UInt16 {
         stateLock.lock()
@@ -64,6 +67,12 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
             self.authToken = authToken
         }
         self.writesHostUserDefaults = writesHostUserDefaults
+        stateLock.unlock()
+    }
+
+    public func setOnReboundHandler(_ handler: ((UInt16) -> Void)?) {
+        stateLock.lock()
+        self.onRebound = handler
         stateLock.unlock()
     }
 
@@ -128,12 +137,14 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
 
         let newBaseURL = "http://127.0.0.1:\(actualPort)"
         stateLock.lock()
+        self.manuallyStopped = false
         self.listenFD = fd
         self._port = actualPort
         self._baseURLString = newBaseURL
         self.running = true
         let shouldWriteDefaults = self.writesHostUserDefaults
         let currentToken = self.authToken
+        let reboundHandler = self.onRebound
         stateLock.unlock()
 
         if shouldWriteDefaults {
@@ -144,6 +155,8 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
         let actionLabel = (currentRunning || oldFD >= 0) ? "已重建" : "已启动"
         host.appendDiagnosticLog("🌐 本机 HTTP 服务\(actionLabel)：\(newBaseURL) (gen=\(newGeneration))")
         NSLog("[TvboxRuntime] 本机 HTTP 服务%@：%@", actionLabel, newBaseURL)
+
+        reboundHandler?(actualPort)
 
         acceptQueue.async { [weak self] in
             self?.acceptLoop(listenFD: fd, generation: newGeneration)
@@ -159,6 +172,7 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
         let fd = listenFD
         listenFD = -1
         running = false
+        manuallyStopped = true
         _baseURLString = nil
         _port = 0
         generation &+= 1
@@ -282,19 +296,26 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
                     Thread.sleep(forTimeInterval: 0.05)
                     continue
                 }
-                // 监听套接字已失效（如 iOS 长时间休眠回收 fd）：仅在仍是当前代际时清理状态并记录日志。
+                // 监听套接字已失效（如 iOS 长时间休眠回收 fd）：仅在仍是当前代际时清理状态并触发自动重建。
                 var shouldCloseFD = false
+                var shouldRebind = false
+                var targetPort: UInt16 = 9981
                 stateLock.lock()
                 if self.generation == generation && self.listenFD == listenFD {
                     self.listenFD = -1
                     self.running = false
                     shouldCloseFD = true
+                    shouldRebind = !self.manuallyStopped
+                    targetPort = self.preferredPort
                 }
                 stateLock.unlock()
                 if shouldCloseFD {
                     let errMsg = String(cString: strerror(err))
                     host.appendDiagnosticLog("⚠️ 本机 HTTP 监听套接字失效并退出循环（errno=\(err): \(errMsg), gen=\(generation)）")
                     Darwin.close(listenFD)
+                    if shouldRebind {
+                        scheduleAutoRebind(targetPort: targetPort, attempt: 1)
+                    }
                 }
                 break
             }
@@ -362,6 +383,12 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
             return
         }
 
+        if path == "/trim" && request.method == "POST" {
+            host.trimIfStarted()
+            sendJSON(fd: fd, status: 200, object: ["ok": true])
+            return
+        }
+
         if path.hasPrefix("/upstream") && request.method == "GET" {
             proxyUpstream(clientFD: fd, path: path, query: query, headers: request.headers)
             return
@@ -369,7 +396,15 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
 
         if path == "/t4" && request.method == "GET" {
             let publicBase = baseURLString ?? "http://127.0.0.1:\(port)"
-            let (status, body) = host.handleT4(query: query, publicBase: publicBase, token: authToken)
+            let (status, body) = host.handleT4(
+                query: query,
+                publicBase: publicBase,
+                token: authToken,
+                isClientCancelled: { Self.isClientDisconnected(fd: fd) }
+            )
+            if status == 499 {
+                return
+            }
             sendRawJSON(fd: fd, status: status, body: body)
             return
         }
@@ -407,6 +442,52 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
         }
 
         sendJSON(fd: fd, status: 404, object: ["error": "not found"])
+    }
+
+    private func scheduleAutoRebind(targetPort: UInt16, attempt: Int) {
+        let delays: [TimeInterval] = [0.25, 0.5, 1.0, 1.5, 2.0]
+        guard attempt >= 1 && attempt <= delays.count else { return }
+        let delay = delays[attempt - 1]
+        recoveryQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let stopped = self.manuallyStopped
+            let alreadyRunning = self.running && self.listenFD >= 0 && self._port > 0
+            self.stateLock.unlock()
+            if stopped || alreadyRunning { return }
+            if self.ensureRunning(preferredPort: targetPort) {
+                self.host.appendDiagnosticLog("♻️ 本机 HTTP 监听套接字自动重建成功（第 \(attempt) 次）")
+                return
+            }
+            self.scheduleAutoRebind(targetPort: targetPort, attempt: attempt + 1)
+        }
+    }
+
+    /// 非阻塞检测客户端 HTTP 套接字是否已主动断开（EOF / RST / HUP）。
+    private static func isClientDisconnected(fd: Int32) -> Bool {
+        guard fd >= 0 else { return true }
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+        let pr = Darwin.poll(&pfd, 1, 0)
+        if pr < 0 {
+            return errno != EINTR
+        }
+        if pr == 0 {
+            return false
+        }
+        if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            return true
+        }
+        if (pfd.revents & Int16(POLLIN)) != 0 {
+            var b: UInt8 = 0
+            let n = Darwin.recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT)
+            if n == 0 {
+                return true
+            }
+            if n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
+                return true
+            }
+        }
+        return false
     }
 
     private func isAuthorized(headers: [String: String], query: [String: String]) -> Bool {

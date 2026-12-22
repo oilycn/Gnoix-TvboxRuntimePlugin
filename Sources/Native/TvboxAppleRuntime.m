@@ -510,7 +510,6 @@ bool TVAppleRuntimeDumpCDS(const char *resourcePath, const char *archivePath) {
         if (!resourcePath || !archivePath || archivePath[0] == '\0') return false;
         NSString *root = @(resourcePath);
         NSString *targetPath = @(archivePath);
-        NSString *tmpPath = [targetPath stringByAppendingString:@".tmp"];
         NSString *host = [root stringByAppendingPathComponent:@"JavaHost"];
         NSString *bindingsJar = [host stringByAppendingPathComponent:@"apple-bindings.jar"];
         NSString *hostJar = [host stringByAppendingPathComponent:@"host.jar"];
@@ -519,7 +518,7 @@ bool TVAppleRuntimeDumpCDS(const char *resourcePath, const char *archivePath) {
             return false;
         }
         [fm createDirectoryAtPath:[targetPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:NULL];
-        [fm removeItemAtPath:tmpPath error:NULL];
+        [fm removeItemAtPath:targetPath error:NULL];
 
         unsigned long long megabytes = fittedHeap(heapLimit());
         if (megabytes == 0) return false;
@@ -537,7 +536,7 @@ bool TVAppleRuntimeDumpCDS(const char *resourcePath, const char *archivePath) {
             @"-Xms32m",
             @"-Xss2m",
             @"-Xshare:dump",
-            [@"-XX:SharedArchiveFile=" stringByAppendingString:tmpPath],
+            [@"-XX:SharedArchiveFile=" stringByAppendingString:targetPath],
             @"-XX:CompressedClassSpaceSize=128m",
             [NSString stringWithFormat:@"-XX:MaxMetaspaceSize=%um", megabytes >= 512 ? 320u : 256u],
             @"-XX:+UseSerialGC",
@@ -562,19 +561,11 @@ bool TVAppleRuntimeDumpCDS(const char *resourcePath, const char *archivePath) {
         };
         JavaVM *dumpVM = NULL;
         JNIEnv *dumpEnv = NULL;
-        // 注意：OpenJDK -Xshare:dump 完成后会自动退出当前子进程，仅应在独立 LiveProcess Worker 中调用。
+        // 注意：OpenJDK -Xshare:dump 直接写入目标路径并在完成后 vm_exit(0) 退出当前子进程，不装 exitHook、不做 .tmp 重命名。
         jint status = JNI_CreateJavaVM(&dumpVM, (void **)&dumpEnv, &init);
         free(options);
-        if (status == JNI_OK && [fm fileExistsAtPath:tmpPath]) {
-            [fm removeItemAtPath:targetPath error:NULL];
-            [fm moveItemAtPath:tmpPath toPath:targetPath error:NULL];
-            runtimeLog(@"✅ [CDS] Zero 共享归档生成成功：%@", targetPath);
-            return true;
-        }
-        NSDictionary *attrs = [fm attributesOfItemAtPath:tmpPath error:NULL];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:targetPath error:NULL];
         if ([attrs fileSize] > 1024 * 1024) {
-            [fm removeItemAtPath:targetPath error:NULL];
-            [fm moveItemAtPath:tmpPath toPath:targetPath error:NULL];
             runtimeLog(@"✅ [CDS] Zero 共享归档生成成功（%llu bytes）", (unsigned long long)[attrs fileSize]);
             return true;
         }

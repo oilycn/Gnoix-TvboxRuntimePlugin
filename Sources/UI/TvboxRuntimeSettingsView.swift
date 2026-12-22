@@ -3,7 +3,7 @@
 //  TvboxRuntimePlugin
 //
 //  SPDX-License-Identifier: GPL-3.0-only
-//  TVBox 本地运行时状态与运维页面（中文 UI）。
+//  影核状态与运维页面（中文 UI）。
 //
 
 import SwiftUI
@@ -51,7 +51,7 @@ public struct TvboxRuntimeSettingsView: View {
             actionsSection
             footerSection
         }
-        .navigationTitle("TVBox 本地运行时")
+        .navigationTitle("影核")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -92,7 +92,7 @@ public struct TvboxRuntimeSettingsView: View {
                             .textSelection(.enabled)
                     }
                 }
-                .navigationTitle("运行时日志")
+                .navigationTitle("影核日志")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarLeading) {
@@ -292,7 +292,7 @@ public struct TvboxRuntimeSettingsView: View {
                 }
 
             Button {
-                statusBanner = "正在重启本机 TVBox 运行时…"
+                statusBanner = "正在重启影核引擎…"
                 TvboxWorkerCoordinator.shared.restartAsync()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { refresh() }
             } label: {
@@ -316,17 +316,37 @@ public struct TvboxRuntimeSettingsView: View {
                 }
 
             Button {
-                TvboxEmbeddedHost.shared.trimIfStarted()
-                statusBanner = snapshot.jvmStarted ? "已投递内存回收指令（trim）" : "JVM 尚未启动，无需回收"
-                refresh()
+                if activeMode == .hotspotJIT {
+                    statusBanner = "正在通知 JIT 子进程释放空闲内存…"
+                    TvboxWorkerCoordinator.shared.triggerRemoteTrim { ok in
+                        DispatchQueue.main.async {
+                            statusBanner = ok ? "已投递内存回收指令（trim）" : "投递内存回收指令失败"
+                            refresh()
+                        }
+                    }
+                } else {
+                    TvboxEmbeddedHost.shared.trimIfStarted()
+                    statusBanner = snapshot.jvmStarted ? "已投递内存回收指令（trim）" : "JVM 尚未启动，无需回收"
+                    refresh()
+                }
             } label: {
                 Label("释放空闲内存", systemImage: "memorychip")
             }
 
             Button {
-                let started = TvboxEmbeddedHost.shared.warmAsync()
-                statusBanner = started ? "已在后台触发预热" : "正在预热中，请稍候"
-                refresh()
+                if activeMode == .hotspotJIT {
+                    statusBanner = "正在通知 JIT 子进程预热…"
+                    TvboxWorkerCoordinator.shared.triggerRemoteWarm { started in
+                        DispatchQueue.main.async {
+                            statusBanner = started ? "已在 JIT 子进程后台触发预热" : "正在预热中，请稍候"
+                            refresh()
+                        }
+                    }
+                } else {
+                    let started = TvboxEmbeddedHost.shared.warmAsync()
+                    statusBanner = started ? "已在后台触发预热" : "正在预热中，请稍候"
+                    refresh()
+                }
             } label: {
                 Label("预热最近使用的源", systemImage: "flame")
             }
@@ -364,7 +384,7 @@ public struct TvboxRuntimeSettingsView: View {
 
     private var footerSection: some View {
         Section {
-            Text("本插件按 GPL-3.0 独立开源，仅绑定本机回环地址 127.0.0.1，不会触发局域网权限弹窗。默认在后台静默预热 OpenJDK Zero 与本地已缓存 JAR 的热点类；关闭开关后则仅在首次调用 JAR 源时按需启动。")
+            Text("影核按 GPL-3.0 独立开源，仅绑定本机回环地址 127.0.0.1，不会触发局域网权限弹窗。支持独立 LiveProcess 子进程 HotSpot 21 真 JIT 与宿主内 OpenJDK Zero 免 JIT 双引擎，配合 AppCDS 共享类缓存与后台预热加速常用源加载。")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -389,13 +409,34 @@ public struct TvboxRuntimeSettingsView: View {
     }
 
     private var cdsDisplayText: String {
-        if isCurrentCDSActive { return "已启用（硬盘共享类加速）" }
         let cdsDir = TvboxEmbeddedHost.shared.storageRoot.appendingPathComponent("cds")
-        if let items = try? FileManager.default.contentsOfDirectory(atPath: cdsDir.path),
-           items.contains(where: { $0.hasSuffix(".jsa") }) {
-            return "归档已就绪（下次重启生效）"
+        let fm = FileManager.default
+        let prefix = activeMode == .hotspotJIT ? "hotspot21-" : "zero-"
+        var archiveSizeText: String?
+        if let items = try? fm.contentsOfDirectory(atPath: cdsDir.path) {
+            for name in items where name.hasPrefix(prefix) && name.hasSuffix(".jsa") {
+                let full = cdsDir.appendingPathComponent(name).path
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                   let size = (attrs[.size] as? NSNumber)?.int64Value,
+                   size > 1024 * 1024 {
+                    archiveSizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+                    break
+                }
+            }
         }
-        return "尚未生成"
+        if isCurrentCDSActive {
+            if let archiveSizeText {
+                return "已启用（\(archiveSizeText)）"
+            }
+            return "已启用（共享类加速）"
+        }
+        if TvboxWorkerCoordinator.shared.isDumpingCDS {
+            return "后台生成中…"
+        }
+        if let archiveSizeText {
+            return "已生成（\(archiveSizeText)，重启引擎生效）"
+        }
+        return "等待生成"
     }
 
     private var displayedJVMStatusText: String {

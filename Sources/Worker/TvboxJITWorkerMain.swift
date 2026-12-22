@@ -8,6 +8,7 @@
 
 import Darwin
 import Foundation
+import notify
 
 @_silgen_name("TVAppleRuntimeConfigureJIT")
 private func nativeConfigureJIT(_ jitEnabled: Int32, _ hasTXM: Int32)
@@ -58,6 +59,7 @@ public func tvboxJITWorkerMain(
     let readyFilePath = config["readyFilePath"] as? String
     let statusFilePath = config["statusFilePath"] as? String
     let preferredPort = UInt16((config["port"] as? NSNumber)?.intValue ?? 9981)
+    let autoPrewarm = (config["autoPrewarm"] as? Bool) ?? true
 
     appendWorkerStatus(statusFilePath, "worker_entered:jit=\(jitEnabled),txm=\(hasTXM)")
 
@@ -79,10 +81,14 @@ public func tvboxJITWorkerMain(
         resourcePath: resourcePath,
         storageRoot: URL(fileURLWithPath: storageRoot, isDirectory: true)
     )
+    TvboxEmbeddedHost.shared.configureWorkerPrewarm(enabled: autoPrewarm)
     TvboxLoopbackHTTPServer.shared.configureWorker(
         authToken: authToken.isEmpty ? nil : authToken,
         writesHostUserDefaults: false
     )
+    TvboxLoopbackHTTPServer.shared.setOnReboundHandler { newPort in
+        writeReadyFile(readyFilePath, port: newPort)
+    }
 
     // 先在 8MB 大栈线程完成 HotSpot 21 启动与 TXM Detach，再对外暴露 /health，
     // 确保宿主一旦探测到 200 OK 即说明真 JIT 已 100% 就绪。
@@ -108,8 +114,35 @@ public func tvboxJITWorkerMain(
     appendWorkerStatus(statusFilePath, "http_ready:port=\(actualPort)")
     TVAppleRuntimeAppendLog("🎉 HotSpot 21 JIT Worker 已就绪：\(TvboxLoopbackHTTPServer.shared.baseURLString ?? "") (pid=\(getpid()))")
 
-    // 长期保活直至宿主终止本扩展进程。
+    // 注册宿主唤醒通知：熄屏/切回前台时若监听套接字已被系统回收，立即重建并回写 readyFile。
+    var wakeToken: Int32 = 0
+    let wakeQueue = DispatchQueue(label: "tvbox.worker.wake", qos: .userInitiated)
+    _ = notify_register_dispatch("cn.oily.gnoix.tvbox.worker.wake", &wakeToken, wakeQueue) { _ in
+        if TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: preferredPort) {
+            let livePort = TvboxLoopbackHTTPServer.shared.port
+            if livePort > 0 {
+                writeReadyFile(readyFilePath, port: livePort)
+            }
+        }
+    }
+
+    // Worker 就绪后在后台静默预热最近使用的 1 个本地已缓存源运行时，减少用户首次打开影幕的等待。
+    TvboxEmbeddedHost.shared.prewarmRecentRuntimeAsync(
+        delay: 0.8,
+        publicBase: "http://127.0.0.1:\(actualPort)",
+        token: authToken
+    )
+
+    // 长期保活直至宿主终止本扩展进程；定期巡检监听套接字是否仍存活。
     while true {
-        Thread.sleep(forTimeInterval: 60.0)
+        Thread.sleep(forTimeInterval: 5.0)
+        if !TvboxLoopbackHTTPServer.shared.isRunning {
+            if TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: preferredPort) {
+                let livePort = TvboxLoopbackHTTPServer.shared.port
+                if livePort > 0 {
+                    writeReadyFile(readyFilePath, port: livePort)
+                }
+            }
+        }
     }
 }

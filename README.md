@@ -1,6 +1,6 @@
-# Gnoix TVBox Runtime Plugin
+# 影核（Gnoix-TvboxRuntimePlugin）
 
-Gnoix 的独立开源 **TVBox JAR 运行时** 插件。目标是在 iPhone / iPad（iOS 17+）本机直接运行 TVBox 的 Android JAR / DEX 爬虫源（`csp_*`），**不依赖任何外部桥接服务器**。
+**影核**是 Gnoix 的独立开源本机 **TVBox JAR 运行时引擎** 插件。目标是在 iPhone / iPad（iOS 17+）本机直接运行 TVBox 的 Android JAR / DEX 爬虫源（`csp_*`），**不依赖任何外部桥接服务器**。
 
 - 独立插件：不放进影幕（`YingMuPlugin`），也不放进宿主（`Gnoix`）
 - 插件内嵌 [tvbox-silicon](https://github.com/jo32/tvbox-silicon) 的 Apple 运行时：
@@ -67,7 +67,7 @@ git push origin runtime-v1.0.0
 
 1. 打开 Gnoix → **设置 → Gnoix 插件 → 导入 Gnoix 插件**，选择 `TvboxRuntimePlugin.gnoixplugin`；
 2. 彻底关闭并重新打开 Gnoix（系统低于 iOS 17.0 时加载器会自动跳过并提示原因）；
-3. 进入 **设置 → TVBox 本地运行时** 可查看 JVM 状态、堆上限、按源统计、日志，或执行释放内存 / 清理缓存；
+3. 进入 **设置 → 影核** 可查看 JVM 状态、堆上限、AppCDS 缓存、按源统计、日志，或执行释放内存 / 清理缓存；
 4. 影幕会自动探测本机 `127.0.0.1` 运行时并优先使用，未开启或失败时自动回退到局域网桥接。
 
 ## 注意事项
