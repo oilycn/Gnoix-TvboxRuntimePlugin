@@ -47,6 +47,21 @@ char *TVAppleRuntimeCopyJavaLogPath(void);
 /// 线程安全地向 Caches/tvbox-runtime.log 追加一行带时间戳的日志。
 void TVAppleRuntimeAppendLog(const char *message);
 
+/// 当前 JVM 是否已成功启用 AppCDS 类数据共享归档。
+bool TVAppleRuntimeIsCDSActive(void);
+
+/// 配置自定义存储与日志目录（Worker 子进程指向宿主沙盒目录；宿主内模式默认使用本进程标准目录）。
+void TVAppleRuntimeSetStoragePaths(const char *storageRoot, const char *cacheDir);
+
+/// 返回当前运行时引擎标识（如 "on-device" / "on-device-jit"）。
+const char *TVAppleRuntimeEngineMode(void);
+
+/// 返回当前运行时虚拟机名称（如 "OpenJDK Zero (免 JIT)" / "OpenJDK 21 HotSpot (JIT)"）。
+const char *TVAppleRuntimeVMName(void);
+
+/// 在当前独立子进程中执行一次性 -Xshare:dump 生成 AppCDS 归档文件（完成后会调用 exit）。
+bool TVAppleRuntimeDumpCDS(const char *resourcePath, const char *archivePath);
+
 #ifdef __cplusplus
 }
 #endif

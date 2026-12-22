@@ -73,12 +73,11 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
             UserPreferencesManager.shared.setTabHidden(true, for: .module(capabilityID))
         }
 
-        // 启动本机回环 HTTP 服务（仅绑定 127.0.0.1，不触发本地网络权限弹窗）。
-        if TvboxLoopbackHTTPServer.shared.start(preferredPort: 9981),
-           let baseURL = TvboxLoopbackHTTPServer.shared.baseURLString {
-            UserDefaults.standard.set(baseURL, forKey: localAPIBaseURLKey)
-            UserDefaults.standard.set(TvboxLoopbackHTTPServer.shared.authToken, forKey: localAPITokenKey)
-        }
+        // 启动双引擎协调器：新宿主 + 配对文件就绪时自动在 LiveProcess 子进程启动 HotSpot 21 真 JIT，
+        // 否则无缝回退宿主内 OpenJDK Zero + AppCDS，统一对外监听 127.0.0.1:9981。
+        UserDefaults.standard.set("http://127.0.0.1:9981", forKey: localAPIBaseURLKey)
+        UserDefaults.standard.set(TvboxWorkerCoordinator.shared.currentAuthToken, forKey: localAPITokenKey)
+        TvboxWorkerCoordinator.shared.bootstrapAsync()
 
         // 在宿主设置页注册诊断与运维入口。
         ModuleSettingsRegistry.shared.register(
@@ -94,7 +93,6 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
         )
 
         installLifecycleObservers()
-        TvboxEmbeddedHost.shared.prewarmJVMAsync(delay: 1.5)
     }
 
     private static func installLifecycleObservers() {
@@ -110,14 +108,10 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
             TvboxEmbeddedHost.shared.trimIfStarted()
         }
 
-        // 长时间熄屏/后台唤醒后，检测并按需重建被 iOS 内核回收的 127.0.0.1 监听套接字。
+        // 长时间熄屏/后台唤醒后，检测并按需重建 JIT Worker 子进程或宿主内 127.0.0.1 监听套接字。
         let ensureHandler: @Sendable (Notification) -> Void = { _ in
             lifecycleQueue.async {
-                if TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: 9981),
-                   let baseURL = TvboxLoopbackHTTPServer.shared.baseURLString {
-                    UserDefaults.standard.set(baseURL, forKey: localAPIBaseURLKey)
-                    UserDefaults.standard.set(TvboxLoopbackHTTPServer.shared.authToken, forKey: localAPITokenKey)
-                }
+                _ = TvboxWorkerCoordinator.shared.ensureRunningSync(forceRestart: false)
             }
         }
         NotificationCenter.default.addObserver(
@@ -139,17 +133,16 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
 @objc(GnoixTvboxRuntimeBridge)
 public final class GnoixTvboxRuntimeBridge: NSObject {
     @objc public static func localAPIBaseURLString() -> String? {
-        TvboxLoopbackHTTPServer.shared.baseURLString
+        TvboxWorkerCoordinator.shared.currentBaseURLString
     }
 
     @objc public static func ensureServerRunning() -> String? {
-        _ = TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: 9981)
-        return TvboxLoopbackHTTPServer.shared.baseURLString
+        TvboxWorkerCoordinator.shared.ensureRunningSync(forceRestart: false)
     }
 
     @objc public static func localAPITokenString() -> String? {
-        guard TvboxLoopbackHTTPServer.shared.baseURLString != nil else { return nil }
-        return TvboxLoopbackHTTPServer.shared.authToken
+        guard TvboxWorkerCoordinator.shared.currentBaseURLString != nil else { return nil }
+        return TvboxWorkerCoordinator.shared.currentAuthToken
     }
 
     @objc public static func isRuntimeAvailable() -> Bool {

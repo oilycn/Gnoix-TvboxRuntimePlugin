@@ -34,6 +34,12 @@ public struct TvboxRuntimeSettingsView: View {
     @State private var exportedLogURL: URL?
     @State private var showClearConfirm = false
     @State private var autoPrewarmEnabled: Bool = TvboxEmbeddedHost.shared.autoPrewarmEnabled
+    @State private var preferJITWorker: Bool = TvboxWorkerCoordinator.shared.preferJITWorker
+    @State private var activeMode: TvboxActiveEngineMode = TvboxWorkerCoordinator.shared.activeMode
+    @State private var activeWorkerPID: Int32 = TvboxWorkerCoordinator.shared.activeWorkerPID
+    @State private var fallbackReason: String = TvboxWorkerCoordinator.shared.fallbackReason
+    @State private var remoteHealth: [String: Any]?
+    @State private var remoteMetrics: [TvboxSourceMetric] = []
 
     public init() {}
 
@@ -156,22 +162,38 @@ public struct TvboxRuntimeSettingsView: View {
                 color: runtimeStatusColor
             )
             statusRow(
+                title: "执行引擎",
+                value: activeEngineDisplayText,
+                color: activeMode == .hotspotJIT ? .green : (activeMode == .starting ? .secondary : .orange)
+            )
+            if activeMode == .hotspotJIT && activeWorkerPID > 0 {
+                statusRow(title: "Worker 进程", value: "PID \(activeWorkerPID)（进程隔离）", color: .secondary)
+            }
+            if !fallbackReason.isEmpty && activeMode == .zeroFallback {
+                statusRow(title: "降级原因", value: fallbackReason, color: .secondary)
+            }
+            statusRow(
+                title: "AppCDS 缓存",
+                value: cdsDisplayText,
+                color: isCurrentCDSActive ? .green : .secondary
+            )
+            statusRow(
                 title: "本机地址",
-                value: TvboxLoopbackHTTPServer.shared.baseURLString ?? "未启动",
-                color: TvboxLoopbackHTTPServer.shared.baseURLString == nil ? .orange : .primary
+                value: TvboxWorkerCoordinator.shared.currentBaseURLString ?? "未启动",
+                color: TvboxWorkerCoordinator.shared.currentBaseURLString == nil ? .orange : .primary
             )
             statusRow(
                 title: "JVM 状态",
-                value: jvmStatusText,
-                color: snapshot.jvmFailed ? .red : (snapshot.jvmStarted ? .green : .secondary)
+                value: displayedJVMStatusText,
+                color: displayedJVMStatusColor
             )
-            statusRow(title: "堆内存上限", value: "\(snapshot.heapLimitMB) MB")
+            statusRow(title: "堆内存上限", value: "\(displayedHeapLimitMB) MB")
             statusRow(title: "并发上限", value: "\(snapshot.maxConcurrency)")
             statusRow(title: "插件版本", value: TvboxEmbeddedHost.serviceVersion)
             statusRow(title: "运行时版本", value: snapshot.runtimeVersion)
             statusRow(
                 title: "请求统计",
-                value: "活跃 \(snapshot.queue.active) · 等待 \(snapshot.queue.waiting) · 成功 \(snapshot.queue.completed) · 失败 \(snapshot.queue.failed)"
+                value: displayedQueueText
             )
             statusRow(
                 title: "缓存占用",
@@ -197,12 +219,12 @@ public struct TvboxRuntimeSettingsView: View {
 
     private var metricsSection: some View {
         Section {
-            if snapshot.metrics.isEmpty {
+            if displayedMetrics.isEmpty {
                 Text("暂无按源统计数据")
                     .foregroundColor(.secondary)
                     .font(.footnote)
             } else {
-                ForEach(snapshot.metrics) { item in
+                ForEach(displayedMetrics) { item in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(item.key)
@@ -231,12 +253,28 @@ public struct TvboxRuntimeSettingsView: View {
                 }
             }
         } header: {
-            Text("按源统计（\(snapshot.metrics.count)）")
+            Text("按源统计（\(displayedMetrics.count)）")
         }
     }
 
     private var actionsSection: some View {
         Section {
+            Toggle("多任务进程真 JIT 加速 (HotSpot 21)", isOn: $preferJITWorker)
+                .onChange(of: preferJITWorker) { _, newValue in
+                    TvboxWorkerCoordinator.shared.preferJITWorker = newValue
+                    statusBanner = newValue ? "正在切换至独立进程 HotSpot 21 真 JIT…" : "正在切换至宿主内 Zero 免 JIT…"
+                    TvboxWorkerCoordinator.shared.restartAsync()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { refresh() }
+                }
+
+            Button {
+                statusBanner = "正在重启本机 TVBox 运行时…"
+                TvboxWorkerCoordinator.shared.restartAsync()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { refresh() }
+            } label: {
+                Label("切换 / 重启本机引擎", systemImage: "arrow.triangle.2.circlepath")
+            }
+
             Toggle("启动时后台预热 JVM", isOn: $autoPrewarmEnabled)
                 .onChange(of: autoPrewarmEnabled) { _, newValue in
                     TvboxEmbeddedHost.shared.autoPrewarmEnabled = newValue
@@ -302,16 +340,91 @@ public struct TvboxRuntimeSettingsView: View {
         }
     }
 
+    private var activeEngineDisplayText: String {
+        switch activeMode {
+        case .hotspotJIT:
+            return "OpenJDK 21 HotSpot（真 JIT）"
+        case .zeroFallback:
+            return "OpenJDK Zero（免 JIT）"
+        case .starting:
+            return "正在探测启动…"
+        }
+    }
+
+    private var isCurrentCDSActive: Bool {
+        if activeMode == .hotspotJIT, let cds = remoteHealth?["cds"] as? Bool {
+            return cds
+        }
+        return TvboxEmbeddedHost.shared.cdsActive
+    }
+
+    private var cdsDisplayText: String {
+        if isCurrentCDSActive { return "已启用（硬盘共享类加速）" }
+        let cdsDir = TvboxEmbeddedHost.shared.storageRoot.appendingPathComponent("cds")
+        if let items = try? FileManager.default.contentsOfDirectory(atPath: cdsDir.path),
+           items.contains(where: { $0.hasSuffix(".jsa") }) {
+            return "归档已就绪（下次重启生效）"
+        }
+        return "尚未生成"
+    }
+
+    private var displayedJVMStatusText: String {
+        if activeMode == .hotspotJIT, let h = remoteHealth {
+            let started = (h["javaStarted"] as? Bool) ?? false
+            return started ? "运行中（JIT 子进程）" : "启动中…"
+        }
+        return jvmStatusText
+    }
+
+    private var displayedJVMStatusColor: Color {
+        if activeMode == .hotspotJIT, let h = remoteHealth {
+            return ((h["javaStarted"] as? Bool) ?? false) ? .green : .secondary
+        }
+        return snapshot.jvmFailed ? .red : (snapshot.jvmStarted ? .green : .secondary)
+    }
+
+    private var displayedHeapLimitMB: UInt64 {
+        if activeMode == .hotspotJIT,
+           let detail = remoteHealth?["javaDetail"] as? [String: Any],
+           let mb = (detail["heapLimitMB"] as? NSNumber)?.uint64Value, mb > 0 {
+            return mb
+        }
+        return snapshot.heapLimitMB
+    }
+
+    private var displayedQueueText: String {
+        if activeMode == .hotspotJIT, let q = remoteHealth?["queue"] as? [String: Any] {
+            let a = (q["active"] as? NSNumber)?.intValue ?? 0
+            let w = (q["waiting"] as? NSNumber)?.intValue ?? 0
+            let c = (q["completed"] as? NSNumber)?.intValue ?? 0
+            let f = (q["failed"] as? NSNumber)?.intValue ?? 0
+            return "活跃 \(a) · 等待 \(w) · 成功 \(c) · 失败 \(f)"
+        }
+        return "活跃 \(snapshot.queue.active) · 等待 \(snapshot.queue.waiting) · 成功 \(snapshot.queue.completed) · 失败 \(snapshot.queue.failed)"
+    }
+
+    private var displayedMetrics: [TvboxSourceMetric] {
+        activeMode == .hotspotJIT ? remoteMetrics : snapshot.metrics
+    }
+
     private var runtimeStatusText: String {
         if !snapshot.isAvailable { return "缺少 AppleRuntime 资源" }
+        if activeMode == .hotspotJIT {
+            if let ok = remoteHealth?["ok"] as? Bool, ok {
+                return "就绪（真 JIT）"
+            }
+            return "JIT 子进程运行中"
+        }
         if snapshot.jvmFailed { return "不可用（启动失败）" }
-        if TvboxLoopbackHTTPServer.shared.baseURLString == nil { return "HTTP 服务未启动" }
+        if TvboxWorkerCoordinator.shared.currentBaseURLString == nil { return "HTTP 服务未启动" }
         return snapshot.warming ? "就绪（预热中）" : "就绪"
     }
 
     private var runtimeStatusColor: Color {
-        if !snapshot.isAvailable || snapshot.jvmFailed { return .red }
-        if TvboxLoopbackHTTPServer.shared.baseURLString == nil { return .orange }
+        if !snapshot.isAvailable { return .red }
+        if activeMode == .hotspotJIT { return .green }
+        if snapshot.jvmFailed { return .red }
+        if TvboxWorkerCoordinator.shared.currentBaseURLString == nil { return .orange }
         return .green
     }
 
@@ -340,11 +453,33 @@ public struct TvboxRuntimeSettingsView: View {
 
     private func refresh() {
         snapshot = TvboxEmbeddedHost.shared.snapshot()
+        activeMode = TvboxWorkerCoordinator.shared.activeMode
+        activeWorkerPID = TvboxWorkerCoordinator.shared.activeWorkerPID
+        fallbackReason = TvboxWorkerCoordinator.shared.fallbackReason
         exportedLogURL = TvboxEmbeddedHost.shared.exportDiagnosticLogURL()
+        if activeMode == .hotspotJIT {
+            TvboxWorkerCoordinator.shared.fetchRemoteHealth { health in
+                DispatchQueue.main.async { self.remoteHealth = health }
+            }
+            TvboxWorkerCoordinator.shared.fetchRemoteMetrics { list in
+                DispatchQueue.main.async { self.remoteMetrics = list }
+            }
+        }
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: 9981)
+            _ = TvboxWorkerCoordinator.shared.ensureRunningSync(forceRestart: false)
             DispatchQueue.main.async {
                 snapshot = TvboxEmbeddedHost.shared.snapshot()
+                activeMode = TvboxWorkerCoordinator.shared.activeMode
+                activeWorkerPID = TvboxWorkerCoordinator.shared.activeWorkerPID
+                fallbackReason = TvboxWorkerCoordinator.shared.fallbackReason
+                if activeMode == .hotspotJIT {
+                    TvboxWorkerCoordinator.shared.fetchRemoteHealth { health in
+                        DispatchQueue.main.async { self.remoteHealth = health }
+                    }
+                    TvboxWorkerCoordinator.shared.fetchRemoteMetrics { list in
+                        DispatchQueue.main.async { self.remoteMetrics = list }
+                    }
+                }
             }
         }
     }

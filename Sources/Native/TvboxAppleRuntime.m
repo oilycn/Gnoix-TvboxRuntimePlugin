@@ -68,23 +68,63 @@ static jmethodID requestMethod = NULL;
 #endif
 static BOOL runtimeStarted = NO;
 static BOOL failed = NO;
+static BOOL cdsActive = NO;
 static unsigned long long activeHeapLimitMB = 0;
 static NSString *lastErrorMessage = @"";
+static NSString *customStorageRoot = nil;
+static NSString *customCacheDir = nil;
 
-static NSString *runtimeLogFilePath(void) {
+static NSString *effectiveCacheDirectory(void) {
+    pthread_mutex_lock(&stateLock);
+    NSString *overrideDir = customCacheDir;
+    pthread_mutex_unlock(&stateLock);
+    if (overrideDir.length > 0) {
+        return overrideDir;
+    }
     NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
     if (!cache || cache.length == 0) {
         cache = NSTemporaryDirectory();
     }
-    return [cache stringByAppendingPathComponent:@"tvbox-runtime.log"];
+    return cache;
+}
+
+#if !defined(TVBOX_RUNTIME_STUB_NATIVE) || !TVBOX_RUNTIME_STUB_NATIVE
+static NSString *effectiveStorageRoot(void) {
+    pthread_mutex_lock(&stateLock);
+    NSString *overrideRoot = customStorageRoot;
+    pthread_mutex_unlock(&stateLock);
+    if (overrideRoot.length > 0) {
+        return overrideRoot;
+    }
+    NSString *appSupport = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    if (!appSupport || appSupport.length == 0) {
+        appSupport = effectiveCacheDirectory();
+    }
+    return [appSupport stringByAppendingPathComponent:@"GnoixTvboxRuntime"];
+}
+
+static NSString *runtimeVersionString(const char *resourcePath) {
+    if (!resourcePath || resourcePath[0] == '\0') return @"unknown";
+    NSString *path = [@(resourcePath) stringByAppendingPathComponent:@"runtime-version"];
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return trimmed.length > 0 ? trimmed : @"unknown";
+}
+
+static NSString *cdsArchivePathForRuntime(const char *resourcePath, unsigned long long heapMB) {
+    NSString *cdsDir = [effectiveStorageRoot() stringByAppendingPathComponent:@"cds"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:cdsDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *ver = runtimeVersionString(resourcePath);
+    return [cdsDir stringByAppendingPathComponent:[NSString stringWithFormat:@"zero-%@-%llum.jsa", ver, heapMB]];
+}
+#endif
+
+static NSString *runtimeLogFilePath(void) {
+    return [effectiveCacheDirectory() stringByAppendingPathComponent:@"tvbox-runtime.log"];
 }
 
 static NSString *javaLogFilePath(void) {
-    NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-    if (!cache || cache.length == 0) {
-        cache = NSTemporaryDirectory();
-    }
-    return [cache stringByAppendingPathComponent:@"tvbox-java.log"];
+    return [effectiveCacheDirectory() stringByAppendingPathComponent:@"tvbox-java.log"];
 }
 
 static void runtimeLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -426,6 +466,133 @@ void TVAppleRuntimeAppendLog(const char *message) {
     }
 }
 
+bool TVAppleRuntimeIsCDSActive(void) {
+    pthread_mutex_lock(&stateLock);
+    bool value = cdsActive;
+    pthread_mutex_unlock(&stateLock);
+    return value;
+}
+
+void TVAppleRuntimeSetStoragePaths(const char *storageRoot, const char *cacheDir) {
+    pthread_mutex_lock(&stateLock);
+    customStorageRoot = (storageRoot && storageRoot[0] != '\0') ? [@(storageRoot) copy] : nil;
+    customCacheDir = (cacheDir && cacheDir[0] != '\0') ? [@(cacheDir) copy] : nil;
+    pthread_mutex_unlock(&stateLock);
+}
+
+const char *TVAppleRuntimeEngineMode(void) {
+    return "on-device";
+}
+
+const char *TVAppleRuntimeVMName(void) {
+    return "OpenJDK Zero (免 JIT)";
+}
+
+bool TVAppleRuntimeDumpCDS(const char *resourcePath, const char *archivePath) {
+    @autoreleasepool {
+#if defined(TVBOX_RUNTIME_STUB_NATIVE) && TVBOX_RUNTIME_STUB_NATIVE
+        (void)resourcePath;
+        (void)archivePath;
+        return false;
+#else
+        if (!resourcePath || !archivePath || archivePath[0] == '\0') return false;
+        NSString *root = @(resourcePath);
+        NSString *targetPath = @(archivePath);
+        NSString *tmpPath = [targetPath stringByAppendingString:@".tmp"];
+        NSString *host = [root stringByAppendingPathComponent:@"JavaHost"];
+        NSString *bindingsJar = [host stringByAppendingPathComponent:@"apple-bindings.jar"];
+        NSString *hostJar = [host stringByAppendingPathComponent:@"host.jar"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:bindingsJar] || ![fm fileExistsAtPath:hostJar]) {
+            return false;
+        }
+        [fm createDirectoryAtPath:[targetPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:NULL];
+        [fm removeItemAtPath:tmpPath error:NULL];
+
+        unsigned long long megabytes = fittedHeap(heapLimit());
+        if (megabytes == 0) return false;
+        NSString *classpath = [NSString stringWithFormat:@"%@:%@", bindingsJar, hostJar];
+        NSArray<NSString *> *libFiles = [[fm contentsOfDirectoryAtPath:[host stringByAppendingPathComponent:@"lib"] error:NULL]
+                                         sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *file in libFiles) {
+            if ([file.pathExtension isEqualToString:@"jar"]) {
+                classpath = [classpath stringByAppendingFormat:@":%@/lib/%@", host, file];
+            }
+        }
+        runtimeLog(@"📦 [CDS] 开始为 OpenJDK Zero 生成共享归档：%@ (-Xmx%llum)", targetPath.lastPathComponent, megabytes);
+        NSArray<NSString *> *arguments = @[
+            [NSString stringWithFormat:@"-Xmx%llum", megabytes],
+            @"-Xms32m",
+            @"-Xss2m",
+            @"-Xshare:dump",
+            [@"-XX:SharedArchiveFile=" stringByAppendingString:tmpPath],
+            @"-XX:CompressedClassSpaceSize=128m",
+            [NSString stringWithFormat:@"-XX:MaxMetaspaceSize=%um", megabytes >= 512 ? 320u : 256u],
+            @"-XX:+UseSerialGC",
+            @"-XX:+DisableAttachMechanism",
+            @"-Xrs",
+            [@"-Djava.home=" stringByAppendingString:[root stringByAppendingPathComponent:@"lib"]],
+            [@"-Djava.class.path=" stringByAppendingString:classpath],
+            [@"-Djava.io.tmpdir=" stringByAppendingString:NSTemporaryDirectory()]
+        ];
+        NSUInteger argCount = arguments.count;
+        JavaVMOption *options = calloc(argCount, sizeof(JavaVMOption));
+        if (!options) return false;
+        for (NSUInteger i = 0; i < argCount; i++) {
+            options[i].optionString = (char *)arguments[i].UTF8String;
+            options[i].extraInfo = NULL;
+        }
+        JavaVMInitArgs init = {
+            .version = JNI_VERSION_1_8,
+            .nOptions = (jint)argCount,
+            .options = options,
+            .ignoreUnrecognized = JNI_TRUE
+        };
+        JavaVM *dumpVM = NULL;
+        JNIEnv *dumpEnv = NULL;
+        // 注意：OpenJDK -Xshare:dump 完成后会自动退出当前子进程，仅应在独立 LiveProcess Worker 中调用。
+        jint status = JNI_CreateJavaVM(&dumpVM, (void **)&dumpEnv, &init);
+        free(options);
+        if (status == JNI_OK && [fm fileExistsAtPath:tmpPath]) {
+            [fm removeItemAtPath:targetPath error:NULL];
+            [fm moveItemAtPath:tmpPath toPath:targetPath error:NULL];
+            runtimeLog(@"✅ [CDS] Zero 共享归档生成成功：%@", targetPath);
+            return true;
+        }
+        NSDictionary *attrs = [fm attributesOfItemAtPath:tmpPath error:NULL];
+        if ([attrs fileSize] > 1024 * 1024) {
+            [fm removeItemAtPath:targetPath error:NULL];
+            [fm moveItemAtPath:tmpPath toPath:targetPath error:NULL];
+            runtimeLog(@"✅ [CDS] Zero 共享归档生成成功（%llu bytes）", (unsigned long long)[attrs fileSize]);
+            return true;
+        }
+        runtimeLog(@"⚠️ [CDS] Zero 共享归档生成失败（status=%d）", (int)status);
+        return false;
+#endif
+    }
+}
+
+/// 供独立无界面 LiveProcess 子进程调用的一次性 Zero AppCDS 生成入口。
+__attribute__((visibility("default")))
+int GnoixTvboxZeroDumpCDSMain(const char *configJSON, int jitEnabled, int hasTXM) {
+    (void)jitEnabled;
+    (void)hasTXM;
+    @autoreleasepool {
+        if (!configJSON) return 1;
+        NSData *data = [[NSString stringWithUTF8String:configJSON] dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *cfg = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        NSString *resPath = cfg[@"resourcePath"];
+        NSString *storageRoot = cfg[@"storageRoot"];
+        NSString *cacheDir = cfg[@"cacheDir"];
+        NSString *archivePath = cfg[@"archivePath"];
+        if (storageRoot.length > 0 || cacheDir.length > 0) {
+            TVAppleRuntimeSetStoragePaths(storageRoot.UTF8String, cacheDir.UTF8String);
+        }
+        if (resPath.length == 0 || archivePath.length == 0) return 2;
+        return TVAppleRuntimeDumpCDS(resPath.UTF8String, archivePath.UTF8String) ? 0 : 3;
+    }
+}
+
 #if !defined(TVBOX_RUNTIME_STUB_NATIVE) || !TVBOX_RUNTIME_STUB_NATIVE
 // 须在持有 startLock 时调用；若本次完成了 JNI_CreateJavaVM，则通过 outEnv 返回已 attach 到当前线程的 JNIEnv*。
 static char *ensureRuntimeLocked(const char *resourcePath, JNIEnv **outEnv) {
@@ -482,7 +649,7 @@ static char *ensureRuntimeLocked(const char *resourcePath, JNIEnv **outEnv) {
                                                                  info[@"CFBundleShortVersionString"] ?: @"0",
                                                                  info[@"CFBundleVersion"] ?: @"0"]];
 
-    NSArray<NSString *> *arguments = @[
+    NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithArray:@[
         heap,
         @"-Xms32m",
         [@"-XX:ErrorFile=" stringByAppendingString:errorFile],
@@ -506,7 +673,18 @@ static char *ensureRuntimeLocked(const char *resourcePath, JNIEnv **outEnv) {
         [@"-Djava.home=" stringByAppendingString:[root stringByAppendingPathComponent:@"lib"]],
         [@"-Djava.class.path=" stringByAppendingString:classpath],
         [@"-Djava.io.tmpdir=" stringByAppendingString:NSTemporaryDirectory()]
-    ];
+    ]];
+
+    BOOL usingCDS = NO;
+    NSString *archivePath = cdsArchivePathForRuntime(resourcePath, megabytes);
+    NSDictionary *archiveAttrs = [fm attributesOfItemAtPath:archivePath error:NULL];
+    if (archiveAttrs && [archiveAttrs fileSize] > 1024 * 1024) {
+        [arguments addObject:@"-Xshare:auto"];
+        [arguments addObject:[@"-XX:SharedArchiveFile=" stringByAppendingString:archivePath]];
+        usingCDS = YES;
+        runtimeLog(@"⚡️ 检测到 Zero AppCDS 归档，启用共享类加速：%@ (%llu MB)",
+                   archivePath.lastPathComponent, (unsigned long long)([archiveAttrs fileSize] / (1024 * 1024)));
+    }
 
     NSUInteger argCount = arguments.count;
     JavaVMOption *options = calloc(argCount + 2, sizeof(JavaVMOption));
@@ -575,9 +753,10 @@ static char *ensureRuntimeLocked(const char *resourcePath, JNIEnv **outEnv) {
 
     pthread_mutex_lock(&stateLock);
     runtimeStarted = YES;
+    cdsActive = usingCDS;
     pthread_mutex_unlock(&stateLock);
     watchMemoryPressure(resourcePath);
-    runtimeLog(@"本机 OpenJDK Zero 运行时启动成功（-Xmx%lluM）", megabytes);
+    runtimeLog(@"本机 OpenJDK Zero 运行时启动成功（-Xmx%lluM, cds=%@）", megabytes, usingCDS ? @"YES" : @"NO");
     if (outEnv) *outEnv = env;
     return NULL;
 }

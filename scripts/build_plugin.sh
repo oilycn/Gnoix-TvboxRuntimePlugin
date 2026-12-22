@@ -99,7 +99,7 @@ OBJC_OBJ="$BUILD_DIR/TvboxAppleRuntime.o"
 SWIFT_SOURCES=()
 while IFS= read -r file; do
   SWIFT_SOURCES+=("$file")
-done < <(find "$ROOT_DIR/Sources" -name "*.swift" | sort)
+done < <(find "$ROOT_DIR/Sources" -name "*.swift" -not -path "*/Worker/*" | sort)
 
 if [[ ${#SWIFT_SOURCES[@]} -eq 0 ]]; then
   echo "❌ 未找到 Swift 源码" >&2
@@ -224,6 +224,222 @@ if [[ -f "$APPLE_RUNTIME_DIR/runtime-version" ]]; then
   cp "$APPLE_RUNTIME_DIR/runtime-version" "$FW_DIR/runtime-version"
 fi
 
+HOTSPOT_SRC="${HOTSPOT21_DIR:-$ROOT_DIR/Vendor/HotSpot21/iphoneos}"
+if [[ -f "$HOTSPOT_SRC/lib/server/libjvm.dylib" ]]; then
+  echo "🚀 [4.5/5] 打包独立 HotSpot 21 真 JIT Worker 与原生桥接库..."
+  HOTSPOT_DST="$FW_DIR/HotSpot21"
+  rm -rf "$HOTSPOT_DST"
+  cp -R "$HOTSPOT_SRC" "$HOTSPOT_DST"
+
+  # 修补 HotSpot libjvm.dylib 与 libjava.dylib 中的 RTLD_FIRST (0x100) -> RTLD_LAZY (0x1)
+  python3 - "$HOTSPOT_DST/lib/server/libjvm.dylib" "$HOTSPOT_DST/lib/libjava.dylib" <<'PY'
+import re, struct, subprocess, sys
+
+def patch_symbol(dylib_path, sym_name):
+    dis = subprocess.check_output(
+        ["xcrun", "llvm-objdump", "-d", f"--disassemble-symbols={sym_name}", dylib_path],
+        text=True,
+    )
+    # 找到 mov w1, #0x100 的虚拟地址
+    vm_addr = None
+    for line in dis.splitlines():
+        if "mov\tw1, #0x100" in line or "mov w1, #0x100" in line:
+            m = re.match(r"\s*([0-9a-fA-F]+):", line)
+            if m:
+                vm_addr = int(m.group(1), 16)
+                break
+    if vm_addr is None:
+        if "mov\tw1, #0x1" in dis or "mov w1, #0x1" in dis:
+            print(f"  ℹ️  {dylib_path} ({sym_name}) 已是 RTLD_LAZY")
+            return
+        sys.exit(f"❌ 未在 {dylib_path} ({sym_name}) 中找到 mov w1, #0x100")
+
+    # 通过 otool -l 将 __TEXT 虚拟地址映射为文件偏移
+    sections = subprocess.check_output(["otool", "-l", dylib_path], text=True)
+    file_off = None
+    in_text = False
+    sec_addr = sec_off = sec_size = 0
+    for line in sections.splitlines():
+        s = line.strip()
+        if s == "sectname __text":
+            in_text = True
+        elif in_text and s.startswith("addr "):
+            sec_addr = int(s.split()[1], 16)
+        elif in_text and s.startswith("size "):
+            sec_size = int(s.split()[1], 16)
+        elif in_text and s.startswith("offset "):
+            sec_off = int(s.split()[1], 10)
+            if sec_addr <= vm_addr < sec_addr + sec_size:
+                file_off = sec_off + (vm_addr - sec_addr)
+            break
+    if file_off is None:
+        sys.exit(f"❌ 无法计算 {dylib_path} ({sym_name}) 的文件偏移 (vm=0x{vm_addr:x})")
+
+    data = bytearray(open(dylib_path, "rb").read())
+    old_insn = struct.unpack_from("<I", data, file_off)[0]
+    if old_insn != 0x52802001:
+        sys.exit(f"❌ {dylib_path} ({sym_name}) 偏移 0x{file_off:x} 指令异常: 0x{old_insn:08x}")
+    struct.pack_into("<I", data, file_off, 0x52800021)
+    open(dylib_path, "wb").write(data)
+    print(f"  ✅ 已修补 {dylib_path} ({sym_name}): RTLD_FIRST (0x100) -> RTLD_LAZY (0x1)")
+
+patch_symbol(sys.argv[1], "__ZN2os26get_default_process_handleEv")
+patch_symbol(sys.argv[2], "_getProcessHandle")
+PY
+
+  # 验证 HotSpot 两处均已确认为 RTLD_LAZY
+  HS_JVM_DIS="$(xcrun llvm-objdump -d --disassemble-symbols=__ZN2os26get_default_process_handleEv "$HOTSPOT_DST/lib/server/libjvm.dylib")"
+  HS_JAVA_DIS="$(xcrun llvm-objdump -d --disassemble-symbols=_getProcessHandle "$HOTSPOT_DST/lib/libjava.dylib")"
+  if grep -q "#0x100" <<< "$HS_JVM_DIS$HS_JAVA_DIS"; then
+    echo "❌ HotSpot21 dylib 仍残留 RTLD_FIRST (#0x100)！" >&2
+    exit 1
+  fi
+
+  # 从 libTVAppleRuntime.a 精确抽取 Unicorn/Capstone/Keystone/JNA/libffi 链接为独立 dylib
+  python3 - "$APPLE_RUNTIME_DIR/lib/libTVAppleRuntime.a" "$HOTSPOT_DST/libTvboxNativeBridges.dylib" "$SDK_PATH" "$TARGET" <<'PY'
+import os, subprocess, sys, tempfile
+
+lib, out_dylib, sdk, target = sys.argv[1:]
+with tempfile.TemporaryDirectory() as td:
+    members = []
+    with open(lib, "rb") as f:
+        assert f.read(8) == b"!<arch>\n"
+        idx = 0
+        while True:
+            hdr = f.read(60)
+            if len(hdr) < 60: break
+            name = hdr[:16].decode("ascii").strip()
+            size = int(hdr[48:58].decode("ascii").strip())
+            data = f.read(size)
+            if size % 2 == 1: f.read(1)
+            if name.startswith("#1/"):
+                nlen = int(name[3:])
+                real_name = data[:nlen].rstrip(b"\x00").decode("ascii", errors="replace")
+                payload = data[nlen:]
+            else:
+                real_name = name.rstrip("/")
+                payload = data
+            if real_name.endswith(".o"):
+                p = os.path.join(td, f"{idx:04d}_{real_name}")
+                with open(p, "wb") as of:
+                    of.write(payload)
+                members.append((idx, real_name, p))
+                idx += 1
+
+    out = subprocess.check_output(["nm", "-P", *[m[2] for m in members]], text=True, errors="replace")
+    path_to_idx = {m[2]: m[0] for m in members}
+    idx_to_path = {m[0]: m[2] for m in members}
+    defs, undefs = {}, {}
+    cur = -1
+    for line in out.splitlines():
+        if line.endswith(":"):
+            cur = path_to_idx.get(line[:-1], -1)
+            continue
+        if cur < 0: continue
+        parts = line.split()
+        if len(parts) >= 2:
+            sym, typ = parts[0], parts[1]
+            if typ == "U":
+                undefs.setdefault(cur, set()).add(sym)
+            elif typ in ("T", "D", "S", "B", "C", "R"):
+                defs.setdefault(sym, set()).add(cur)
+
+    seeds = set()
+    seed_prefixes = (
+        "_JNI_OnLoad_unicorn", "_JNI_OnLoad_disassembler", "_JNI_OnLoad_jnidispatch",
+        "_TVJNA_OnLoad", "_TVUnicorn_OnLoad",
+        "_Java_capstone_", "_Java_com_github_unidbg_", "_Java_com_sun_jna_",
+        "_uc_", "_cs_", "_ks_", "_ffi_",
+    )
+    for sym, idxs in defs.items():
+        if sym.startswith(seed_prefixes):
+            seeds.update(idxs)
+
+    jdk_objs = set()
+    for sym, idxs in defs.items():
+        if sym == "_JNI_CreateJavaVM" or sym.startswith(("_JVM_", "_JIO_", "_Java_java_", "_Java_sun_", "_Java_jdk_")):
+            jdk_objs.update(idxs)
+
+    needed = set(seeds) - jdk_objs
+    queue = list(needed)
+    while queue:
+        o = queue.pop()
+        for u in undefs.get(o, ()):
+            for prov in defs.get(u, ()):
+                if prov not in needed and prov not in jdk_objs:
+                    needed.add(prov)
+                    queue.append(prov)
+
+    needed_files = [idx_to_path[i] for i in sorted(needed)]
+    cmd = [
+        "xcrun", "--sdk", "iphoneos", "clang++",
+        "-target", target,
+        "-isysroot", sdk,
+        "-dynamiclib",
+        "-install_name", "@rpath/libTvboxNativeBridges.dylib",
+        "-Wl,-export_dynamic",
+        "-o", out_dylib,
+        *needed_files,
+        "-lz", "-liconv",
+        "-framework", "Foundation",
+    ]
+    subprocess.check_call(cmd)
+    syms = subprocess.check_output(["nm", "-gU", out_dylib], text=True)
+    if " _JNI_CreateJavaVM\n" in syms:
+        sys.exit("❌ libTvboxNativeBridges.dylib 不应包含 _JNI_CreateJavaVM！")
+    for req in ("_JNI_OnLoad_unicorn", "_JNI_OnLoad_disassembler", "_JNI_OnLoad_jnidispatch", "_ks_open", "_cs_open"):
+        if f" {req}\n" not in syms:
+            sys.exit(f"❌ libTvboxNativeBridges.dylib 缺少关键符号 {req}")
+    print(f"  ✅ 已生成 libTvboxNativeBridges.dylib ({len(needed)} objs, {os.path.getsize(out_dylib)/(1024*1024):.2f} MB)")
+PY
+
+  # 编译独立 HotSpot 21 Worker 动态库（零 GnoixPluginKit / 零 Zero 依赖）
+  WORKER_BUILD_DIR="$ROOT_DIR/build/worker-arm64"
+  rm -rf "$WORKER_BUILD_DIR"
+  mkdir -p "$WORKER_BUILD_DIR"
+
+  xcrun --sdk iphoneos clang -target "$TARGET" -isysroot "$SDK_PATH" \
+    -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter \
+    -I "$ROOT_DIR/Sources/Native" \
+    -I "$APPLE_RUNTIME_DIR/include" \
+    -c "$ROOT_DIR/Sources/Worker/TvboxJITRuntime.m" \
+    -o "$WORKER_BUILD_DIR/TvboxJITRuntime.o"
+
+  xcrun --sdk iphoneos swiftc \
+    -target "$TARGET" \
+    -sdk "$SDK_PATH" \
+    -O \
+    -swift-version 5 \
+    -parse-as-library \
+    -whole-module-optimization \
+    -emit-object \
+    -module-name TvboxJITWorker \
+    -import-objc-header "$ROOT_DIR/Sources/Native/TvboxAppleRuntime.h" \
+    -o "$WORKER_BUILD_DIR/TvboxJITWorker-swift.o" \
+    "$ROOT_DIR/Sources/Runtime/TvboxEmbeddedHost.swift" \
+    "$ROOT_DIR/Sources/Server/TvboxLoopbackHTTPServer.swift" \
+    "$ROOT_DIR/Sources/Worker/TvboxJITWorkerMain.swift"
+
+  xcrun --sdk iphoneos clang++ \
+    -target "$TARGET" \
+    -isysroot "$SDK_PATH" \
+    -dynamiclib \
+    -install_name "@rpath/libTvboxJITWorker.dylib" \
+    -Wl,-export_dynamic \
+    "$WORKER_BUILD_DIR/TvboxJITRuntime.o" \
+    "$WORKER_BUILD_DIR/TvboxJITWorker-swift.o" \
+    -framework Foundation -framework Security \
+    -o "$HOTSPOT_DST/libTvboxJITWorker.dylib"
+
+  if ! nm -gU "$HOTSPOT_DST/libTvboxJITWorker.dylib" | grep -q " _GnoixHeadlessWorkerMain$"; then
+    echo "❌ libTvboxJITWorker.dylib 缺少 _GnoixHeadlessWorkerMain 入口符号！" >&2
+    exit 1
+  fi
+  echo "  ✅ 已生成 HotSpot21/libTvboxJITWorker.dylib"
+else
+  echo "ℹ️  未找到 $HOTSPOT_SRC/lib/server/libjvm.dylib，跳过 HotSpot 21 Worker 打包（仅输出 Zero 免 JIT 模式）"
+fi
+
 # 反汇编强制校验：确保动态插件进程句柄使用 RTLD_LAZY (0x1)，而非仅搜索宿主主二进制的 RTLD_FIRST (0x100)
 echo "🔍 校验 process handle dlopen 标志（必须为 RTLD_LAZY）..."
 HANDLE_DISASM="$(xcrun llvm-objdump -d --disassemble-symbols=__ZN2os26get_default_process_handleEv,_getProcessHandle "$FW_DIR/TvboxRuntimePlugin")"
@@ -253,6 +469,9 @@ for sym in \
   _TVAppleRuntimeCopyLogPath \
   _TVAppleRuntimeCopyJavaLogPath \
   _TVAppleRuntimeAppendLog \
+  _TVAppleRuntimeIsCDSActive \
+  _TVAppleRuntimeDumpCDS \
+  _GnoixTvboxZeroDumpCDSMain \
   _JNI_CreateJavaVM \
   _JNI_OnLoad_java \
   _JNI_OnLoad_net \

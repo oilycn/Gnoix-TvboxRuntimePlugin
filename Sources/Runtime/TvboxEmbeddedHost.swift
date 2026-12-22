@@ -41,6 +41,15 @@ private func nativeRuntimeCopyJavaLogPath() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("TVAppleRuntimeAppendLog")
 private func nativeRuntimeAppendLog(_ message: UnsafePointer<CChar>)
 
+@_silgen_name("TVAppleRuntimeIsCDSActive")
+private func nativeRuntimeIsCDSActive() -> Bool
+
+@_silgen_name("TVAppleRuntimeEngineMode")
+private func nativeRuntimeEngineMode() -> UnsafePointer<CChar>
+
+@_silgen_name("TVAppleRuntimeVMName")
+private func nativeRuntimeVMName() -> UnsafePointer<CChar>
+
 // MARK: - 统计与快照模型
 
 public struct TvboxQueueStats: Sendable {
@@ -136,7 +145,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.0.7"
+        return "1.1.0"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
@@ -201,13 +210,42 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     private let urlSession: URLSession
 
-    public let resourcePath: String
-    public let storageRoot: URL
-    private let jarsDir: URL
-    private let runtimesDir: URL
-    private let sitesDir: URL
-    private let metricsFile: URL
-    private let sourcesFile: URL
+    public private(set) var resourcePath: String
+    public private(set) var storageRoot: URL
+    private var jarsDir: URL
+    private var runtimesDir: URL
+    private var sitesDir: URL
+    private var metricsFile: URL
+    private var sourcesFile: URL
+
+    /// Worker 子进程注入宿主共享的插件资源与存储目录（须在启动 HTTP 服务前调用）。
+    public func configure(resourcePath: String, storageRoot: URL) {
+        let fm = FileManager.default
+        stateLock.lock()
+        self.resourcePath = resourcePath
+        self.storageRoot = storageRoot
+        self.jarsDir = storageRoot.appendingPathComponent("jars", isDirectory: true)
+        self.runtimesDir = storageRoot.appendingPathComponent("runtimes", isDirectory: true)
+        self.sitesDir = storageRoot.appendingPathComponent("sites", isDirectory: true)
+        self.metricsFile = storageRoot.appendingPathComponent("metrics.json")
+        self.sourcesFile = storageRoot.appendingPathComponent("last_sources.json")
+        stateLock.unlock()
+
+        for dir in [storageRoot, jarsDir, runtimesDir, sitesDir] {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        loadMetrics()
+    }
+
+    /// 在 8MB 大栈线程同步完成 JVM 启动（供 HotSpot 21 JIT Worker 在对外暴露 /health 前调用）。
+    public func ensureJVMStartedSync() -> Bool {
+        guard isAvailable, !jvmFailed else { return false }
+        if jvmStarted { return true }
+        let res = resourcePath
+        return TvboxLargeStackRunner.run(name: "tvbox-jvm-boot") {
+            res.withCString { nativeRuntimeEnsureStarted($0) }
+        }
+    }
 
     private init() {
         self.concurrencySemaphore = DispatchSemaphore(value: maxConcurrency)
@@ -265,6 +303,9 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     public var jvmStarted: Bool { nativeRuntimeIsStarted() }
     public var jvmFailed: Bool { nativeRuntimeHasFailed() }
     public var heapLimitMB: UInt64 { nativeRuntimeHeapLimitMB() }
+    public var cdsActive: Bool { nativeRuntimeIsCDSActive() }
+    public var engineMode: String { String(cString: nativeRuntimeEngineMode()) }
+    public var vmName: String { String(cString: nativeRuntimeVMName()) }
 
     public var lastError: String {
         guard let ptr = nativeRuntimeCopyLastError() else { return "" }
@@ -519,6 +560,9 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             "alive": ok,
             "started": started,
             "failed": failed,
+            "cds": cdsActive,
+            "vm": vmName,
+            "pid": Int(getpid()),
             "heapLimitMB": heapLimitMB,
             "runtimeVersion": runtimeVersion,
             "lastError": lastError
@@ -527,7 +571,10 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             "ok": ok,
             "service": "gnoix-tvbox-runtime",
             "version": Self.serviceVersion,
-            "mode": "on-device",
+            "mode": engineMode,
+            "vm": vmName,
+            "cds": cdsActive,
+            "pid": Int(getpid()),
             "warming": warming,
             "java": ok,
             "javaStarted": started,

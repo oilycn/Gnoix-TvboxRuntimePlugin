@@ -107,3 +107,33 @@ du -sh "$OUT_DIR/iphoneos"
 if [[ -f "$OUT_DIR/iphoneos/runtime-version" ]]; then
   echo "   runtime-version: $(cat "$OUT_DIR/iphoneos/runtime-version")"
 fi
+
+# 可选拉取并精简 iOS arm64 OpenJDK 21 HotSpot（供 LiveProcess 真 JIT Worker 使用）
+if [[ "${FETCH_HOTSPOT21:-1}" == "1" ]]; then
+  HS_OUT="$ROOT_DIR/Vendor/HotSpot21/iphoneos"
+  if [[ ! -f "$HS_OUT/lib/server/libjvm.dylib" ]]; then
+    HS_URL="${HOTSPOT21_URL:-https://assets.angelauramc.dev/openjdk/ios-arm64/jre21-ios-aarch64.zip}"
+    echo "⬇️  下载 OpenJDK 21 HotSpot (iOS arm64)..."
+    curl -fL --retry 3 -o "$TMP_DIR/jre21-ios-aarch64.zip" "$HS_URL"
+    unzip -o -q "$TMP_DIR/jre21-ios-aarch64.zip" -d "$TMP_DIR/hs_zip"
+    mkdir -p "$TMP_DIR/hs_unpacked"
+    tar -xf "$TMP_DIR/hs_zip"/jre21-*.tar.xz -C "$TMP_DIR/hs_unpacked"
+    rm -rf "$HS_OUT"
+    mkdir -p "$HS_OUT/lib/server" "$HS_OUT/lib/security" "$HS_OUT/conf"
+    cp "$TMP_DIR/hs_unpacked/release" "$HS_OUT/"
+    cp -R "$TMP_DIR/hs_unpacked/conf/" "$HS_OUT/conf/"
+    cp -R "$TMP_DIR/hs_unpacked/lib/security/" "$HS_OUT/lib/security/"
+    cp "$TMP_DIR/hs_unpacked/lib/server/libjvm.dylib" "$HS_OUT/lib/server/"
+    for d in libjli.dylib libjava.dylib libjimage.dylib libverify.dylib libzip.dylib libnet.dylib libnio.dylib libextnet.dylib libprefs.dylib libsyslookup.dylib; do
+      cp "$TMP_DIR/hs_unpacked/lib/$d" "$HS_OUT/lib/"
+    done
+    cp "$TMP_DIR/hs_unpacked/lib/modules" "$HS_OUT/lib/"
+    cp "$TMP_DIR/hs_unpacked/lib/tzdb.dat" "$HS_OUT/lib/"
+    cp "$TMP_DIR/hs_unpacked/lib/jvm.cfg" "$HS_OUT/lib/"
+    cp "$TMP_DIR/hs_unpacked/lib/classlist" "$HS_OUT/lib/"
+    echo "✅ HotSpot 21 已就绪："
+    du -sh "$HS_OUT"
+  else
+    echo "ℹ️  HotSpot 21 已存在：$HS_OUT"
+  fi
+fi

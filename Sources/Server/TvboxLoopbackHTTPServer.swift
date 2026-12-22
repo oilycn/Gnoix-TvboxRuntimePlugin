@@ -15,7 +15,10 @@ import Security
 public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
     public static let shared = TvboxLoopbackHTTPServer()
 
-    public let authToken: String
+    public private(set) var authToken: String
+    private var writesHostUserDefaults = true
+    private static let localAPIBaseURLKey = "TvboxRuntime.LocalAPIBaseURL"
+    private static let localAPITokenKey = "TvboxRuntime.LocalAPIToken"
 
     private let lifecycleLock = NSLock()
     private let stateLock = NSLock()
@@ -53,6 +56,15 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
     private init(host: TvboxEmbeddedHost = .shared) {
         self.host = host
         self.authToken = Self.generateToken(byteCount: 16)
+    }
+
+    public func configureWorker(authToken: String?, writesHostUserDefaults: Bool) {
+        stateLock.lock()
+        if let authToken, !authToken.isEmpty {
+            self.authToken = authToken
+        }
+        self.writesHostUserDefaults = writesHostUserDefaults
+        stateLock.unlock()
     }
 
     public func start(preferredPort: UInt16 = 9981) -> Bool {
@@ -120,10 +132,14 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
         self._port = actualPort
         self._baseURLString = newBaseURL
         self.running = true
+        let shouldWriteDefaults = self.writesHostUserDefaults
+        let currentToken = self.authToken
         stateLock.unlock()
 
-        UserDefaults.standard.set(newBaseURL, forKey: GnoixTvboxRuntimePluginEntry.localAPIBaseURLKey)
-        UserDefaults.standard.set(authToken, forKey: GnoixTvboxRuntimePluginEntry.localAPITokenKey)
+        if shouldWriteDefaults {
+            UserDefaults.standard.set(newBaseURL, forKey: Self.localAPIBaseURLKey)
+            UserDefaults.standard.set(currentToken, forKey: Self.localAPITokenKey)
+        }
 
         let actionLabel = (currentRunning || oldFD >= 0) ? "已重建" : "已启动"
         host.appendDiagnosticLog("🌐 本机 HTTP 服务\(actionLabel)：\(newBaseURL) (gen=\(newGeneration))")
