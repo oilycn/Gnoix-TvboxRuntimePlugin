@@ -32,6 +32,7 @@ public struct TvboxRuntimeSettingsView: View {
     @State private var runtimeLogText = ""
     @State private var javaLogText = ""
     @State private var exportedLogURL: URL?
+    @State private var didCopyLog = false
     @State private var showClearConfirm = false
     @State private var autoPrewarmEnabled: Bool = TvboxEmbeddedHost.shared.autoPrewarmEnabled
     @State private var preferJITWorker: Bool = TvboxWorkerCoordinator.shared.preferJITWorker
@@ -95,14 +96,33 @@ public struct TvboxRuntimeSettingsView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarLeading) {
-                        Button("复制") {
+                        Button {
                             UIPasteboard.general.string = displayedLogText
+                            didCopyLog = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                didCopyLog = false
+                            }
+                        } label: {
+                            Image(systemName: didCopyLog ? "checkmark" : "doc.on.doc")
+                                .foregroundColor(didCopyLog ? .green : .primary)
                         }
+                        .accessibilityLabel("复制日志")
+
                         if let url = exportedLogURL {
                             ShareLink(item: url) {
-                                Label("分享", systemImage: "square.and.arrow.up")
+                                Image(systemName: "square.and.arrow.up")
                             }
+                            .accessibilityLabel("分享日志")
                         }
+
+                        Button(role: .destructive) {
+                            TvboxEmbeddedHost.shared.clearLogs()
+                            reloadLogs()
+                            statusBanner = "已清理运行日志"
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .accessibilityLabel("清空日志")
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button {
@@ -111,9 +131,13 @@ public struct TvboxRuntimeSettingsView: View {
                             Image(systemName: "arrow.clockwise")
                         }
                         .accessibilityLabel("刷新日志")
-                        Button("关闭") {
+
+                        Button {
                             showLogSheet = false
+                        } label: {
+                            Image(systemName: "xmark")
                         }
+                        .accessibilityLabel("关闭")
                     }
                 }
             }

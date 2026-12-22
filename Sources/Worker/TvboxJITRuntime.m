@@ -90,11 +90,21 @@ static void runtimeLog(NSString *format, ...) {
         NSFileManager *fm = [NSFileManager defaultManager];
         [fm createDirectoryAtPath:[logPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:NULL];
         NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:NULL];
-        if ([attrs fileSize] > 2 * 1024 * 1024) {
+        if ([attrs fileSize] > 512 * 1024) {
+            NSData *existing = [NSData dataWithContentsOfFile:logPath];
+            NSUInteger keep = 256 * 1024;
+            if (existing.length > keep) {
+                NSData *tail = [existing subdataWithRange:NSMakeRange(existing.length - keep, keep)];
+                const char *bytes = tail.bytes;
+                const char *nl = memchr(bytes, '\n', tail.length);
+                if (nl && (NSUInteger)(nl - bytes + 1) < tail.length) {
+                    tail = [tail subdataWithRange:NSMakeRange((NSUInteger)(nl - bytes + 1), tail.length - (NSUInteger)(nl - bytes + 1))];
+                }
+                [tail writeToFile:logPath atomically:YES];
+            }
             NSString *previous = [[logPath stringByDeletingLastPathComponent]
                                   stringByAppendingPathComponent:@"tvbox-runtime.previous.log"];
             [fm removeItemAtPath:previous error:NULL];
-            [fm moveItemAtPath:logPath toPath:previous error:NULL];
         }
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
@@ -482,6 +492,15 @@ static char *ensureRuntimeLocked(const char *resourcePath, JNIEnv **outEnv) {
 
     NSString *root = @(resourcePath);
     NSString *hotspotDir = [root stringByAppendingPathComponent:@"HotSpot21"];
+    const char *stagedHSC = getenv("GNOIX_WORKER_HOTSPOT_DIR");
+    if (stagedHSC && stagedHSC[0] != '\0') {
+        NSString *stagedHS = @(stagedHSC);
+        NSString *stagedJVM = [stagedHS stringByAppendingPathComponent:@"lib/server/libjvm.dylib"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:stagedJVM]) {
+            hotspotDir = stagedHS;
+            runtimeLog(@"📁 使用 LP 容器暂存的 HotSpot21 目录：%@", hotspotDir);
+        }
+    }
     NSString *host = [root stringByAppendingPathComponent:@"JavaHost"];
     NSString *bindingsJar = [host stringByAppendingPathComponent:@"apple-bindings.jar"];
     NSString *hostJar = [host stringByAppendingPathComponent:@"host.jar"];

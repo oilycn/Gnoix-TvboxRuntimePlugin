@@ -16,6 +16,7 @@
 #import <Foundation/Foundation.h>
 #import "TvboxAppleRuntime.h"
 
+#include <fcntl.h>
 #include <limits.h>
 #include <os/proc.h>
 #include <pthread.h>
@@ -24,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <TargetConditionals.h>
 
 #if defined(TVBOX_RUNTIME_STUB_NATIVE) && TVBOX_RUNTIME_STUB_NATIVE
@@ -127,6 +129,29 @@ static NSString *javaLogFilePath(void) {
     return [effectiveCacheDirectory() stringByAppendingPathComponent:@"tvbox-java.log"];
 }
 
+static void trimLogFileInPlace(NSString *logPath, NSUInteger maxBytes, NSUInteger keepBytes, NSString *previousName) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:NULL];
+    if ([attrs fileSize] > maxBytes) {
+        NSData *existing = [NSData dataWithContentsOfFile:logPath];
+        if (existing.length > keepBytes) {
+            NSData *tail = [existing subdataWithRange:NSMakeRange(existing.length - keepBytes, keepBytes)];
+            const char *bytes = tail.bytes;
+            const char *nl = memchr(bytes, '\n', tail.length);
+            if (nl && (NSUInteger)(nl - bytes + 1) < tail.length) {
+                tail = [tail subdataWithRange:NSMakeRange((NSUInteger)(nl - bytes + 1), tail.length - (NSUInteger)(nl - bytes + 1))];
+            }
+            [tail writeToFile:logPath atomically:YES];
+        }
+    }
+    if (previousName.length > 0) {
+        NSString *previous = [[logPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:previousName];
+        if ([fm fileExistsAtPath:previous]) {
+            [fm removeItemAtPath:previous error:NULL];
+        }
+    }
+}
+
 static void runtimeLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void runtimeLog(NSString *format, ...) {
     va_list args;
@@ -141,13 +166,7 @@ static void runtimeLog(NSString *format, ...) {
     @autoreleasepool {
         NSString *logPath = runtimeLogFilePath();
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:NULL];
-        if ([attrs fileSize] > 2 * 1024 * 1024) {
-            NSString *previous = [[logPath stringByDeletingLastPathComponent]
-                                  stringByAppendingPathComponent:@"tvbox-runtime.previous.log"];
-            [fm removeItemAtPath:previous error:NULL];
-            [fm moveItemAtPath:logPath toPath:previous error:NULL];
-        }
+        trimLogFileInPlace(logPath, 512 * 1024, 256 * 1024, @"tvbox-runtime.previous.log");
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
         NSString *line = [NSString stringWithFormat:@"%@ %@\n", [df stringFromDate:[NSDate date]], message];
@@ -356,14 +375,7 @@ static char *performRequest(JNIEnv *env, const char *requestJSON) {
 // 将 Java 内部 System.out / System.err 重定向到独立日志文件（不触碰全局 POSIX fd 2 / 宿主 stderr）。
 static void redirectJavaStreamsToFile(JNIEnv *env) {
     NSString *logPath = javaLogFilePath();
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:NULL];
-    if ([attrs fileSize] > 2 * 1024 * 1024) {
-        NSString *previous = [[logPath stringByDeletingLastPathComponent]
-                              stringByAppendingPathComponent:@"tvbox-java.previous.log"];
-        [fm removeItemAtPath:previous error:NULL];
-        [fm moveItemAtPath:logPath toPath:previous error:NULL];
-    }
+    trimLogFileInPlace(logPath, 512 * 1024, 256 * 1024, @"tvbox-java.previous.log");
 
     jclass fosClass = (*env)->FindClass(env, "java/io/FileOutputStream");
     jclass psClass = (*env)->FindClass(env, "java/io/PrintStream");
@@ -572,6 +584,18 @@ bool TVAppleRuntimeDumpCDS(const char *resourcePath, const char *archivePath) {
     }
 }
 
+static void cdsAppendStatus(NSString *statusPath, NSString *stage) {
+    if (![statusPath isKindOfClass:[NSString class]] || statusPath.length == 0 || !stage) return;
+    NSString *line = [NSString stringWithFormat:@"[%.3f] %@\n", [[NSDate date] timeIntervalSince1970], stage];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+    int fd = open(statusPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        write(fd, data.bytes, data.length);
+        close(fd);
+    }
+}
+
 /// 供独立无界面 LiveProcess 子进程调用的一次性 Zero AppCDS 生成入口。
 __attribute__((visibility("default")))
 int GnoixTvboxZeroDumpCDSMain(const char *configJSON, int jitEnabled, int hasTXM) {
@@ -585,11 +609,18 @@ int GnoixTvboxZeroDumpCDSMain(const char *configJSON, int jitEnabled, int hasTXM
         NSString *storageRoot = cfg[@"storageRoot"];
         NSString *cacheDir = cfg[@"cacheDir"];
         NSString *archivePath = cfg[@"archivePath"];
+        NSString *statusPath = cfg[@"statusFilePath"];
         if (storageRoot.length > 0 || cacheDir.length > 0) {
             TVAppleRuntimeSetStoragePaths(storageRoot.UTF8String, cacheDir.UTF8String);
         }
-        if (resPath.length == 0 || archivePath.length == 0) return 2;
-        return TVAppleRuntimeDumpCDS(resPath.UTF8String, archivePath.UTF8String) ? 0 : 3;
+        if (resPath.length == 0 || archivePath.length == 0) {
+            cdsAppendStatus(statusPath, @"cds_dump_invalid_args");
+            return 2;
+        }
+        cdsAppendStatus(statusPath, @"cds_dump_begin");
+        bool ok = TVAppleRuntimeDumpCDS(resPath.UTF8String, archivePath.UTF8String);
+        cdsAppendStatus(statusPath, ok ? @"cds_dump_ok" : @"cds_dump_failed");
+        return ok ? 0 : 3;
     }
 }
 

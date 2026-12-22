@@ -145,7 +145,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.1.1"
+        return "1.1.2"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
@@ -235,6 +235,9 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         loadMetrics()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.pruneLogsIfNeeded()
+        }
     }
 
     /// 在 8MB 大栈线程同步完成 JVM 启动（供 HotSpot 21 JIT Worker 在对外暴露 /health 前调用）。
@@ -279,6 +282,9 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         try? mutableRoot.setResourceValues(resourceValues)
 
         loadMetrics()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.pruneLogsIfNeeded()
+        }
     }
 
     // MARK: - 状态查询
@@ -350,8 +356,87 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return String(decoding: slice, as: UTF8.self)
     }
 
+    private static let maxLogFileBytes: Int64 = 512 * 1024
+    private static let keepLogTailBytes: Int = 256 * 1024
+
+    /// 自动裁剪超限日志并清理过期历史归档、崩溃日志和临时导出文件。
+    public func pruneLogsIfNeeded() {
+        let fm = FileManager.default
+        let workerLog = storageRoot.appendingPathComponent("tvbox-worker.log").path
+        for path in [logPath, javaLogPath, workerLog] where !path.isEmpty {
+            trimLogFile(at: path, maxBytes: Self.maxLogFileBytes, keepBytes: Self.keepLogTailBytes)
+        }
+
+        if !logPath.isEmpty {
+            let cachesDir = (logPath as NSString).deletingLastPathComponent
+            for obsolete in ["tvbox-runtime.previous.log", "tvbox-java.previous.log"] {
+                try? fm.removeItem(atPath: (cachesDir as NSString).appendingPathComponent(obsolete))
+            }
+            if let items = try? fm.contentsOfDirectory(atPath: cachesDir) {
+                let fatalCutoff = Date().addingTimeInterval(-24 * 3600)
+                for name in items where name.hasPrefix("tvbox-embedded-jvm-fatal-") || name.hasPrefix("tvbox-hotspot-fatal-") {
+                    let full = (cachesDir as NSString).appendingPathComponent(name)
+                    if let attrs = try? fm.attributesOfItem(atPath: full),
+                       let mtime = attrs[.modificationDate] as? Date,
+                       mtime < fatalCutoff {
+                        try? fm.removeItem(atPath: full)
+                    }
+                }
+            }
+        }
+
+        let tmpDir = fm.temporaryDirectory.path
+        if let items = try? fm.contentsOfDirectory(atPath: tmpDir) {
+            let tmpCutoff = Date().addingTimeInterval(-3600)
+            for name in items where name.hasPrefix("TvboxRuntime_Logs_") && name.hasSuffix(".txt") {
+                let full = (tmpDir as NSString).appendingPathComponent(name)
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                   let mtime = attrs[.modificationDate] as? Date,
+                   mtime < tmpCutoff {
+                    try? fm.removeItem(atPath: full)
+                }
+            }
+        }
+    }
+
+    public func clearLogs() {
+        let fm = FileManager.default
+        let workerLog = storageRoot.appendingPathComponent("tvbox-worker.log").path
+        for path in [logPath, javaLogPath, workerLog] where !path.isEmpty {
+            if fm.fileExists(atPath: path) {
+                try? Data().write(to: URL(fileURLWithPath: path), options: .atomic)
+            }
+        }
+        if !logPath.isEmpty {
+            let cachesDir = (logPath as NSString).deletingLastPathComponent
+            for obsolete in ["tvbox-runtime.previous.log", "tvbox-java.previous.log"] {
+                try? fm.removeItem(atPath: (cachesDir as NSString).appendingPathComponent(obsolete))
+            }
+        }
+    }
+
+    private func trimLogFile(at path: String, maxBytes: Int64, keepBytes: Int) {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+              fileSize > maxBytes,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              data.count > keepBytes else {
+            return
+        }
+        var tail = data.suffix(keepBytes)
+        if let newlineIndex = tail.firstIndex(of: 0x0A), newlineIndex < tail.endIndex {
+            let next = tail.index(after: newlineIndex)
+            if next < tail.endIndex {
+                tail = tail[next...]
+            }
+        }
+        try? Data(tail).write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+
     /// 导出包含概览、按源统计、原生/请求日志与 Java 输出日志的临时 `.txt` 文件，供系统分享。
     public func exportDiagnosticLogURL() -> URL? {
+        pruneLogsIfNeeded()
         let snap = snapshot()
         let timestamp = Int(Date().timeIntervalSince1970)
         let url = FileManager.default.temporaryDirectory
