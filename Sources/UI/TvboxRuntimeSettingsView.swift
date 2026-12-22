@@ -341,5 +341,11 @@ public struct TvboxRuntimeSettingsView: View {
     private func refresh() {
         snapshot = TvboxEmbeddedHost.shared.snapshot()
         exportedLogURL = TvboxEmbeddedHost.shared.exportDiagnosticLogURL()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: 9981)
+            DispatchQueue.main.async {
+                snapshot = TvboxEmbeddedHost.shared.snapshot()
+            }
+        }
     }
 }

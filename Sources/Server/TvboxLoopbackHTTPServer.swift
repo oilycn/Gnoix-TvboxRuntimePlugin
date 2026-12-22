@@ -15,16 +15,37 @@ import Security
 public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
     public static let shared = TvboxLoopbackHTTPServer()
 
-    public private(set) var port: UInt16 = 0
-    public private(set) var baseURLString: String?
     public let authToken: String
 
+    private let lifecycleLock = NSLock()
     private let stateLock = NSLock()
     private let host: TvboxEmbeddedHost
     private var listenFD: Int32 = -1
+    private var _port: UInt16 = 0
+    private var _baseURLString: String?
     private var running = false
+    private var generation: UInt64 = 0
+    private var preferredPort: UInt16 = 9981
     private let acceptQueue = DispatchQueue(label: "tvbox.http.accept", qos: .userInitiated)
     private let clientQueue = DispatchQueue(label: "tvbox.http.client", qos: .userInitiated, attributes: .concurrent)
+
+    public var port: UInt16 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _port
+    }
+
+    public var baseURLString: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _baseURLString
+    }
+
+    public var isRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return running && listenFD >= 0 && _port > 0
+    }
 
     private static let maxHeaderBytes = 64 * 1024
     private static let maxBodyBytes = 2 * 1024 * 1024
@@ -35,46 +56,150 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
     }
 
     public func start(preferredPort: UInt16 = 9981) -> Bool {
+        ensureRunning(preferredPort: preferredPort)
+    }
+
+    /// 探测本机回环监听套接字是否仍然存活；若因 iOS 长时间熄屏/挂起被内核回收则自动重建。
+    /// 注意：锁顺序固定为 lifecycleLock -> stateLock，不在持有 stateLock 时执行探活或 close。
+    @discardableResult
+    public func ensureRunning(preferredPort: UInt16? = nil) -> Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        let targetPort: UInt16
         stateLock.lock()
-        if running {
-            stateLock.unlock()
-            return true
+        if let preferredPort, preferredPort > 0 {
+            self.preferredPort = preferredPort
         }
+        targetPort = self.preferredPort
+        let currentRunning = running
+        let currentFD = listenFD
+        let currentPort = _port
         stateLock.unlock()
 
-        let bound = createAndBindSocket(preferredPort: preferredPort)
-            ?? createAndBindSocket(preferredPort: 0)
+        if currentRunning && currentFD >= 0 && currentPort > 0 {
+            if Self.probeListeningSocket(port: currentPort, timeoutMs: 250) {
+                return true
+            }
+            host.appendDiagnosticLog("⚠️ 本机回环 HTTP 服务探活失败（127.0.0.1:\(currentPort)），准备重建监听套接字")
+        }
+
+        // 先失效旧代际并关闭旧监听套接字，避免旧端口占用或旧 acceptLoop 误清状态。
+        stateLock.lock()
+        let oldFD = listenFD
+        listenFD = -1
+        running = false
+        _baseURLString = nil
+        _port = 0
+        generation &+= 1
+        let newGeneration = generation
+        stateLock.unlock()
+
+        if oldFD >= 0 {
+            Darwin.close(oldFD)
+        }
+
+        // 优先重试原定端口（首绑失败后短暂等待 50ms 再试一次），仍失败再回退随机可用端口。
+        var bound = createAndBindSocket(preferredPort: targetPort)
+        if bound == nil && targetPort > 0 {
+            Thread.sleep(forTimeInterval: 0.05)
+            bound = createAndBindSocket(preferredPort: targetPort)
+        }
+        if bound == nil {
+            bound = createAndBindSocket(preferredPort: 0)
+        }
         guard let (fd, actualPort) = bound else {
+            host.appendDiagnosticLog("❌ 启动/重建本机 HTTP 服务失败：无法绑定 127.0.0.1（目标端口 \(targetPort)）")
             NSLog("[TvboxRuntime] 启动本机 HTTP 服务失败：无法绑定 127.0.0.1")
             return false
         }
 
+        let newBaseURL = "http://127.0.0.1:\(actualPort)"
         stateLock.lock()
         self.listenFD = fd
-        self.port = actualPort
-        self.baseURLString = "http://127.0.0.1:\(actualPort)"
+        self._port = actualPort
+        self._baseURLString = newBaseURL
         self.running = true
         stateLock.unlock()
 
-        NSLog("[TvboxRuntime] 本机 HTTP 服务已启动：%@", self.baseURLString ?? "")
+        UserDefaults.standard.set(newBaseURL, forKey: GnoixTvboxRuntimePluginEntry.localAPIBaseURLKey)
+        UserDefaults.standard.set(authToken, forKey: GnoixTvboxRuntimePluginEntry.localAPITokenKey)
+
+        let actionLabel = (currentRunning || oldFD >= 0) ? "已重建" : "已启动"
+        host.appendDiagnosticLog("🌐 本机 HTTP 服务\(actionLabel)：\(newBaseURL) (gen=\(newGeneration))")
+        NSLog("[TvboxRuntime] 本机 HTTP 服务%@：%@", actionLabel, newBaseURL)
 
         acceptQueue.async { [weak self] in
-            self?.acceptLoop(listenFD: fd)
+            self?.acceptLoop(listenFD: fd, generation: newGeneration)
         }
         return true
     }
 
     public func stop() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
         stateLock.lock()
         let fd = listenFD
         listenFD = -1
         running = false
-        baseURLString = nil
-        port = 0
+        _baseURLString = nil
+        _port = 0
+        generation &+= 1
         stateLock.unlock()
         if fd >= 0 {
             Darwin.close(fd)
         }
+    }
+
+    private static func probeListeningSocket(port: UInt16, timeoutMs: Int32) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let result = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if result == 0 {
+            return true
+        }
+        guard errno == EINPROGRESS else {
+            return false
+        }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        while true {
+            let pr = Darwin.poll(&pfd, 1, timeoutMs)
+            if pr < 0 && errno == EINTR { continue }
+            guard pr > 0 else { return false }
+            break
+        }
+        var soError: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else {
+            return false
+        }
+        return soError == 0
+    }
+
+    private static func applyClientTimeouts(fd: Int32, readSeconds: Int = 15, writeSeconds: Int = 30) {
+        var rcvTimeout = timeval(tv_sec: readSeconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
+        var sndTimeout = timeval(tv_sec: writeSeconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
     }
 
     private func createAndBindSocket(preferredPort: UInt16) -> (Int32, UInt16)? {
@@ -121,7 +246,7 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
         return (fd, UInt16(bigEndian: boundAddr.sin_port))
     }
 
-    private func acceptLoop(listenFD: Int32) {
+    private func acceptLoop(listenFD: Int32, generation: UInt64) {
         while true {
             var clientAddr = sockaddr_in()
             var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -131,11 +256,35 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
                 }
             }
             if clientFD < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                // 客户端瞬时中止/唤醒中断：绝不能退出监听循环。
+                if err == EINTR || err == ECONNABORTED || err == ECONNRESET || err == EPROTO || err == EAGAIN || err == EWOULDBLOCK {
+                    continue
+                }
+                // 临时资源紧张：短暂退避后继续接受连接。
+                if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
+                    Thread.sleep(forTimeInterval: 0.05)
+                    continue
+                }
+                // 监听套接字已失效（如 iOS 长时间休眠回收 fd）：仅在仍是当前代际时清理状态并记录日志。
+                var shouldCloseFD = false
+                stateLock.lock()
+                if self.generation == generation && self.listenFD == listenFD {
+                    self.listenFD = -1
+                    self.running = false
+                    shouldCloseFD = true
+                }
+                stateLock.unlock()
+                if shouldCloseFD {
+                    let errMsg = String(cString: strerror(err))
+                    host.appendDiagnosticLog("⚠️ 本机 HTTP 监听套接字失效并退出循环（errno=\(err): \(errMsg), gen=\(generation)）")
+                    Darwin.close(listenFD)
+                }
                 break
             }
             var noSigPipe: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            Self.applyClientTimeouts(fd: clientFD, readSeconds: 15, writeSeconds: 30)
             clientQueue.async { [weak self] in
                 self?.handleClient(fd: clientFD)
             }

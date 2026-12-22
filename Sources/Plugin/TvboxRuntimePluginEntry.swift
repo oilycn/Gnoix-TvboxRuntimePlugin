@@ -49,6 +49,7 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
     private static let didHideDefaultTabKey = "TvboxRuntime.DidHideDefaultTab"
 
     private static var observersInstalled = false
+    private static let lifecycleQueue = DispatchQueue(label: "tvbox.lifecycle.ensure", qos: .userInitiated)
 
     @MainActor
     public static func register() {
@@ -108,6 +109,29 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
         ) { _ in
             TvboxEmbeddedHost.shared.trimIfStarted()
         }
+
+        // 长时间熄屏/后台唤醒后，检测并按需重建被 iOS 内核回收的 127.0.0.1 监听套接字。
+        let ensureHandler: @Sendable (Notification) -> Void = { _ in
+            lifecycleQueue.async {
+                if TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: 9981),
+                   let baseURL = TvboxLoopbackHTTPServer.shared.baseURLString {
+                    UserDefaults.standard.set(baseURL, forKey: localAPIBaseURLKey)
+                    UserDefaults.standard.set(TvboxLoopbackHTTPServer.shared.authToken, forKey: localAPITokenKey)
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: nil,
+            using: ensureHandler
+        )
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: nil,
+            using: ensureHandler
+        )
     }
 }
 
@@ -116,6 +140,11 @@ public final class GnoixTvboxRuntimePluginEntry: NSObject, GnoixPluginEntryPoint
 public final class GnoixTvboxRuntimeBridge: NSObject {
     @objc public static func localAPIBaseURLString() -> String? {
         TvboxLoopbackHTTPServer.shared.baseURLString
+    }
+
+    @objc public static func ensureServerRunning() -> String? {
+        _ = TvboxLoopbackHTTPServer.shared.ensureRunning(preferredPort: 9981)
+        return TvboxLoopbackHTTPServer.shared.baseURLString
     }
 
     @objc public static func localAPITokenString() -> String? {

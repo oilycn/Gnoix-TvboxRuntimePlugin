@@ -136,7 +136,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.0.6"
+        return "1.0.7"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
@@ -286,6 +286,10 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     private func log(_ message: String) {
         message.withCString { nativeRuntimeAppendLog($0) }
+    }
+
+    internal func appendDiagnosticLog(_ message: String) {
+        log(message)
     }
 
     public func readRecentLog(maxBytes: Int = 64 * 1024) -> String {
