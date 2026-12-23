@@ -389,6 +389,17 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
             return
         }
 
+        if path == "/cancel" && (request.method == "POST" || request.method == "GET") {
+            let rid = (query["request"] ?? query["rid"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rid.isEmpty else {
+                sendJSON(fd: fd, status: 400, object: ["error": "缺少 request"])
+                return
+            }
+            host.cancelRequest(rid)
+            sendJSON(fd: fd, status: 200, object: ["ok": true])
+            return
+        }
+
         if path.hasPrefix("/upstream") && request.method == "GET" {
             proxyUpstream(clientFD: fd, path: path, query: query, headers: request.headers)
             return

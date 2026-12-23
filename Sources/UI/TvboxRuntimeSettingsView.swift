@@ -36,6 +36,7 @@ public struct TvboxRuntimeSettingsView: View {
     @State private var showClearConfirm = false
     @State private var autoPrewarmEnabled: Bool = TvboxEmbeddedHost.shared.autoPrewarmEnabled
     @State private var preferJITWorker: Bool = TvboxWorkerCoordinator.shared.preferJITWorker
+    @State private var maxConcurrency: Int = TvboxWorkerCoordinator.shared.maxConcurrencySetting
     @State private var activeMode: TvboxActiveEngineMode = TvboxWorkerCoordinator.shared.activeMode
     @State private var activeWorkerPID: Int32 = TvboxWorkerCoordinator.shared.activeWorkerPID
     @State private var fallbackReason: String = TvboxWorkerCoordinator.shared.fallbackReason
@@ -212,7 +213,8 @@ public struct TvboxRuntimeSettingsView: View {
                 color: displayedJVMStatusColor
             )
             statusRow(title: "堆内存上限", value: "\(displayedHeapLimitMB) MB")
-            statusRow(title: "并发上限", value: "\(snapshot.maxConcurrency)")
+            statusRow(title: "并发上限", value: "\(displayedConcurrency)")
+            statusRow(title: "并发设置", value: "\(maxConcurrency)")
             statusRow(title: "插件版本", value: TvboxEmbeddedHost.serviceVersion)
             statusRow(title: "运行时版本", value: snapshot.runtimeVersion)
             statusRow(
@@ -283,6 +285,16 @@ public struct TvboxRuntimeSettingsView: View {
 
     private var actionsSection: some View {
         Section {
+            Stepper(value: $maxConcurrency, in: 1...12) {
+                Text("搜索并发上限：\(maxConcurrency)")
+            }
+            .onChange(of: maxConcurrency) { _, newValue in
+                TvboxWorkerCoordinator.shared.maxConcurrencySetting = newValue
+                statusBanner = "正在以并发 \(newValue) 重启影核引擎…"
+                TvboxWorkerCoordinator.shared.restartAsync()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { refresh() }
+            }
+
             Toggle("多任务进程真 JIT 加速 (HotSpot 21)", isOn: $preferJITWorker)
                 .onChange(of: preferJITWorker) { _, newValue in
                     TvboxWorkerCoordinator.shared.preferJITWorker = newValue
@@ -452,6 +464,13 @@ public struct TvboxRuntimeSettingsView: View {
             return ((h["javaStarted"] as? Bool) ?? false) ? .green : .secondary
         }
         return snapshot.jvmFailed ? .red : (snapshot.jvmStarted ? .green : .secondary)
+    }
+
+    private var displayedConcurrency: Int {
+        if activeMode == .hotspotJIT, let h = remoteHealth, let n = (h["maxConcurrency"] as? NSNumber)?.intValue, n > 0 {
+            return n
+        }
+        return snapshot.maxConcurrency
     }
 
     private var displayedHeapLimitMB: UInt64 {

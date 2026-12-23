@@ -7,7 +7,7 @@
 //  - 新宿主且配对文件就绪：优先拉起 LiveProcess HotSpot 21 JIT Worker（支持非 TXM 与 iOS 26 TXM）
 //  - 严格单飞串行化：防止多处入口并发拉起多个 LiveProcess 实例互相踩踏
 //  - 动态端口回报：Worker 绑定实际端口后经 .worker_ipc/worker_ready_<nonce>.json 通知宿主，避免 9981 被占时误报 VPN 超时
-//  - 旧宿主 / 未配置配对文件 / VPN 未开 / JIT 失败：自动无缝回退宿主内 OpenJDK Zero + AppCDS，并给出真实阶段原因
+//  - 旧宿主 / 未配置配对文件 / 本机通道未就绪 / JIT 失败：自动无缝回退宿主内 OpenJDK Zero + AppCDS，并给出真实阶段原因
 //
 
 import Foundation
@@ -54,6 +54,19 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
         }
         set {
             UserDefaults.standard.set(newValue, forKey: Self.preferJITDefaultsKey)
+        }
+    }
+
+    /// 引擎并发上限：默认 8（范围 1...12），搜索类请求以网络等待为主，适当并发可接近 TVBox 体验。
+    public var maxConcurrencySetting: Int {
+        get {
+            let saved = UserDefaults.standard.integer(forKey: "TvboxRuntime.MaxConcurrency")
+            if saved >= 1 && saved <= 12 { return saved }
+            return 8
+        }
+        set {
+            let clamped = max(1, min(12, newValue))
+            UserDefaults.standard.set(clamped, forKey: "TvboxRuntime.MaxConcurrency")
         }
     }
 
@@ -390,6 +403,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             "port": Int(Self.preferredPort),
             "authToken": workerAuthToken,
             "autoPrewarm": TvboxEmbeddedHost.shared.autoPrewarmEnabled,
+            "maxConcurrency": maxConcurrencySetting,
             "readyFilePath": readyPath,
             "statusFilePath": statusPath
         ]
@@ -415,8 +429,8 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
             return "拉起 LiveProcess 子进程失败"
         }
 
-        // 最多等待 25 秒：含端内 JIT 挂载 (1-6s) + HotSpot 21 启动与 TXM 祝福 (1-8s) + HTTP 端口绑定
-        let deadline = Date().timeIntervalSince1970 + 25.0
+        // 最多等待 90 秒：首次运行可能触发宿主自动下载并挂载 DDI（约 20MB），之后为 JIT 挂载 (1-6s) + HotSpot 21 启动 + HTTP 绑定
+        let deadline = Date().timeIntervalSince1970 + 90.0
         var reportedPort: UInt16? = nil
         while Date().timeIntervalSince1970 < deadline {
             if let abortText = try? String(contentsOfFile: abortPath, encoding: .utf8) {
@@ -428,7 +442,7 @@ public final class TvboxWorkerCoordinator: @unchecked Sendable {
                 if !reason.isEmpty && reason != "1" {
                     return "端内 JIT 挂载失败：\(reason)"
                 }
-                return "端内 JIT 挂载失败（请确认回环 VPN 已连接）"
+                return "端内 JIT 挂载失败（请确认本机直连 / 回环通道可达，且已开启开发者模式；宿主会自动挂载 DDI）"
             }
 
             if !hostIsWorkerAlive(pid) {

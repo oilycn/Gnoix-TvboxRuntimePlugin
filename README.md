@@ -75,6 +75,7 @@ git push origin runtime-v1.0.0
 - 上游 Apple 运行时要求 **iOS 17.0+**（仅真机 arm64）。
 - 首次调用 JAR 源时才会懒加载 OpenJDK Zero JVM；平时不占用额外 JVM 堆内存。
 - OpenJDK Zero 在同一个进程内不支持销毁重建 JVM，出现启动失败后需重启 App；进入后台或收到内存警告时插件会自动投递 `trim` 释放空闲堆。
+- 搜索/详情并发默认上限为 8（可在 设置 → 影核 → 搜索并发上限 调整为 1~12），搜索类请求以网络等待为主，HotSpot 真 JIT 下可接近 TVBox 的多源并发体验；客户端取消请求时会调用 `/cancel` 立即释放 JVM 并发槽位。
 
 ## 上游与许可
 

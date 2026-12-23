@@ -60,6 +60,7 @@ public func tvboxJITWorkerMain(
     let statusFilePath = config["statusFilePath"] as? String
     let preferredPort = UInt16((config["port"] as? NSNumber)?.intValue ?? 9981)
     let autoPrewarm = (config["autoPrewarm"] as? Bool) ?? true
+    let maxConcurrency = (config["maxConcurrency"] as? NSNumber)?.intValue ?? 0
 
     appendWorkerStatus(statusFilePath, "worker_entered:jit=\(jitEnabled),txm=\(hasTXM)")
 
@@ -82,6 +83,10 @@ public func tvboxJITWorkerMain(
         storageRoot: URL(fileURLWithPath: storageRoot, isDirectory: true)
     )
     TvboxEmbeddedHost.shared.configureWorkerPrewarm(enabled: autoPrewarm)
+    if maxConcurrency > 0 {
+        TvboxEmbeddedHost.shared.configureWorkerConcurrency(maxConcurrency)
+    }
+    appendWorkerStatus(statusFilePath, "worker_concurrency:\(TvboxEmbeddedHost.shared.maxConcurrency)")
     TvboxLoopbackHTTPServer.shared.configureWorker(
         authToken: authToken.isEmpty ? nil : authToken,
         writesHostUserDefaults: false

@@ -145,7 +145,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.1.4"
+        return "1.1.5"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
@@ -156,6 +156,15 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         stateLock.lock()
         workerAutoPrewarmOverride = enabled
         stateLock.unlock()
+    }
+
+    /// Worker 子进程同步宿主侧并发上限（不共享 UserDefaults）；必须在 HTTP 服务启动前调用。
+    public func configureWorkerConcurrency(_ value: Int) {
+        let clamped = max(1, min(12, value))
+        stateLock.lock()
+        maxConcurrency = clamped
+        stateLock.unlock()
+        concurrencySemaphore = DispatchSemaphore(value: clamped)
     }
 
     /// 启动插件后是否在后台静默预热 JVM 与本地已缓存 JAR 的热点源（默认开启）。
@@ -180,11 +189,12 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         }
     }
 
-    /// iOS 内存紧张，默认并发上限设为 3（可通过 UserDefaults 覆盖，范围 1...5）。
-    public let maxConcurrency: Int = {
+    /// 搜索类请求以网络等待为主（HotSpot 已启用真 JIT），默认并发上限提高到 8，接近 TVBox 的多源并发；
+    /// 可通过 UserDefaults / Worker 配置覆盖（范围 1...12）。
+    public private(set) var maxConcurrency: Int = {
         let saved = UserDefaults.standard.integer(forKey: "TvboxRuntime.MaxConcurrency")
-        if saved >= 1 && saved <= 5 { return saved }
-        return 3
+        if saved >= 1 && saved <= 12 { return saved }
+        return 8
     }()
 
     private static let maxJarBytes = 64 * 1024 * 1024
@@ -194,9 +204,12 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     private let jarLock = NSLock()
     private let cacheLock = NSLock()
     private let warmLock = NSLock()
-    private let concurrencySemaphore: DispatchSemaphore
+    private var concurrencySemaphore: DispatchSemaphore
 
     private var queueStats = TvboxQueueStats(active: 0, waiting: 0, completed: 0, failed: 0)
+    /// 客户端主动取消的请求 ID（值记录取消时间，便于定期清理），供 /cancel 立即释放 JVM 请求槽位。
+    private var cancelledRequests: [String: TimeInterval] = [:]
+    private static let cancelledRequestRetention: TimeInterval = 120
     private var detailIDs: [String: String] = [:]
     private var loadedAPIs: Set<String> = []
     private var apiLatencyEMA: [String: Double] = [:]
@@ -270,7 +283,8 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     }
 
     private init() {
-        self.concurrencySemaphore = DispatchSemaphore(value: maxConcurrency)
+        let initialConcurrency = maxConcurrency
+        self.concurrencySemaphore = DispatchSemaphore(value: initialConcurrency)
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 60
@@ -885,6 +899,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             "javaStarted": started,
             "javaDetail": detail,
             "progress": progressPayload(),
+            "maxConcurrency": maxConcurrency,
             "queue": [
                 "active": stats.active,
                 "waiting": stats.waiting,
@@ -1027,6 +1042,56 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     // MARK: - 对外 /t4 执行入口（含缓存、并发合并、限流）
 
+    /// 客户端取消请求：记录 rid 并立即通知 JavaHost 停止该请求，避免被取消的慢请求继续占用并发槽位。
+    public func cancelRequest(_ requestID: String) {
+        let rid = requestID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rid.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        stateLock.lock()
+        cancelledRequests[rid] = now
+        if cancelledRequests.count > 256 {
+            let cutoff = now - Self.cancelledRequestRetention
+            cancelledRequests = cancelledRequests.filter { $0.value >= cutoff }
+        }
+        stateLock.unlock()
+        let cancelJSON = "{\"command\":\"cancel\",\"request\":\(Self.jsonString(rid))}"
+        let resources = resourcePath
+        TvboxLargeStackRunner.runAsync(name: "tvbox-explicit-cancel") {
+            resources.withCString { resPtr in
+                cancelJSON.withCString { cmdPtr in
+                    if let ptr = nativeRuntimeRequest(resPtr, cmdPtr) { free(ptr) }
+                }
+            }
+        }
+    }
+
+    private func isRequestCancelled(_ requestID: String) -> Bool {
+        guard !requestID.isEmpty else { return false }
+        let now = Date().timeIntervalSince1970
+        stateLock.lock()
+        let stamp = cancelledRequests[requestID]
+        let cancelled = stamp.map { now - $0 < Self.cancelledRequestRetention } ?? false
+        if stamp != nil, !cancelled { cancelledRequests.removeValue(forKey: requestID) }
+        stateLock.unlock()
+        return cancelled
+    }
+
+    private func clearRequestCancelled(_ requestID: String) {
+        guard !requestID.isEmpty else { return }
+        stateLock.lock()
+        cancelledRequests.removeValue(forKey: requestID)
+        stateLock.unlock()
+    }
+
+    private static func jsonString(_ text: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [text]),
+           let json = String(data: data, encoding: .utf8),
+           json.count >= 2 {
+            return String(json.dropFirst().dropLast())
+        }
+        return "\"\""
+    }
+
     private func hasNoOtherWaiters(cacheKey: String) -> Bool {
         cacheLock.lock()
         let empty = (inflightWaiters[cacheKey]?.isEmpty ?? true)
@@ -1041,6 +1106,11 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         isClientCancelled: (() -> Bool)? = nil
     ) -> (status: Int, body: Data) {
         let cacheKey = Self.responseCacheKey(query: query, publicBase: publicBase)
+        let explicitRID = (query["rid"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicitRID.isEmpty, isRequestCancelled(explicitRID) {
+            clearRequestCancelled(explicitRID)
+            return (499, Data())
+        }
 
         while true {
             cacheLock.lock()
@@ -1077,7 +1147,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
                         result = .success
                         break
                     }
-                    if isClientCancelled?() == true {
+                    if isClientCancelled?() == true || (!explicitRID.isEmpty && self.isRequestCancelled(explicitRID)) {
                         waiterCancelled = true
                         break
                     }
@@ -1122,13 +1192,16 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             if concurrencySemaphore.wait(timeout: .now() + 0.25) == .success {
                 break
             }
-            if isClientCancelled?() == true && hasNoOtherWaiters(cacheKey: cacheKey) {
+            let cancelledNow = isClientCancelled?() == true
+                || (!explicitRID.isEmpty && isRequestCancelled(explicitRID))
+            if cancelledNow && hasNoOtherWaiters(cacheKey: cacheKey) {
                 cancelledWhileQueued = true
                 break
             }
         }
 
         if cancelledWhileQueued {
+            if !explicitRID.isEmpty { clearRequestCancelled(explicitRID) }
             stateLock.lock()
             queueStats.waiting = max(0, queueStats.waiting - 1)
             stateLock.unlock()
@@ -1144,11 +1217,13 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         queueStats.active += 1
         stateLock.unlock()
 
-        let shouldCancel: (() -> Bool)? = isClientCancelled.map { check in
-            { [weak self] in
-                guard let self else { return false }
-                return check() && self.hasNoOtherWaiters(cacheKey: cacheKey)
+        let shouldCancel: (() -> Bool)? = { [weak self] in
+            guard let self else { return false }
+            if !explicitRID.isEmpty, self.isRequestCancelled(explicitRID) {
+                return self.hasNoOtherWaiters(cacheKey: cacheKey)
             }
+            guard let check = isClientCancelled else { return false }
+            return check() && self.hasNoOtherWaiters(cacheKey: cacheKey)
         }
         let (status, body) = executeSpiderRequest(
             query: query,
@@ -1169,6 +1244,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         stateLock.unlock()
 
         concurrencySemaphore.signal()
+        if !explicitRID.isEmpty { clearRequestCancelled(explicitRID) }
 
         if status == 499 {
             cacheLock.lock()
@@ -1646,7 +1722,8 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let generation = runtimeGenerations[jarHash] ?? 0
             stateLock.unlock()
 
-            let requestID = UUID().uuidString
+            let rid = (query["rid"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let requestID = rid.isEmpty ? UUID().uuidString : rid
             let payload = buildInputPayload(
                 query: query,
                 api: api,
@@ -1836,6 +1913,11 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     }
 
     private func effectiveTimeout(for query: [String: String], api: String) -> TimeInterval {
+        if let raw = query["timeout"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let custom = Double(raw), custom > 0 {
+            // 允许调用方（如详情页跨源探测）指定更短的超时，避免慢源长时间占用并发槽位。
+            return max(3, min(150, custom))
+        }
         if let wd = query["wd"], !wd.isEmpty {
             let tKey = Self.timeoutKey(api: api, query: query)
             stateLock.lock()
@@ -1843,12 +1925,15 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let average = apiLatencyEMA[tKey] ?? 0
             stateLock.unlock()
             if cold || average <= 0 {
-                // iOS Zero 为解释执行且无 JIT，冷启动搜索含首次 JVM 启动与 dex2jar 转换，放宽至 60s。
+                // 冷启动搜索含首次 spider.init / 类加载，放宽至 60s。
                 return 60
             }
             return max(25, min(45, average * 3))
         }
-        return 150
+        if let ids = query["ids"], !ids.isEmpty { return 60 }
+        if let play = query["play"], !play.isEmpty { return 60 }
+        // 首页 / 分类：150s 会让单个卡死请求长期占用槽位；90s 足够覆盖慢站。
+        return 90
     }
 
     private static func isBrokenRuntimeError(_ message: String) -> Bool {
