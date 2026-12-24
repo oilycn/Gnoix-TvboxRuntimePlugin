@@ -145,7 +145,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.2.2"
+        return "1.2.3"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
@@ -763,7 +763,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
                     "active": true,
                     "jvmStarted": started,
                     "stage": "downloading_jar",
-                    "message": "正在下载源插件包…",
+                    "message": "正在下载该源的 JAR 文件…",
                     "source": sourceKey,
                     "elapsed": elapsed,
                     "converted": 0,
