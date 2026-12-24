@@ -239,14 +239,16 @@ APPLE_PYTHON_DIR="${APPLE_PYTHON_DIR:-$ROOT_DIR/Vendor/ApplePython/iphoneos}"
 if [[ -d "$APPLE_PYTHON_DIR/Frameworks" && -d "$APPLE_PYTHON_DIR/python" && -d "$APPLE_PYTHON_DIR/PythonHost" ]]; then
   echo "🐍 打包内嵌 Python 运行时（PythonHost + CPython 3.14 + module frameworks）..."
   mkdir -p "$FW_DIR/Frameworks"
-  rsync -a "$APPLE_PYTHON_DIR/Frameworks/" "$FW_DIR/Frameworks/"
-  rsync -a "$APPLE_PYTHON_DIR/python/" "$FW_DIR/python/"
-  rsync -a "$APPLE_PYTHON_DIR/PythonHost/" "$FW_DIR/PythonHost/"
+  rsync -a --exclude '__pycache__' --exclude '*.pyc' "$APPLE_PYTHON_DIR/Frameworks/" "$FW_DIR/Frameworks/"
+  rsync -a --exclude '__pycache__' --exclude '*.pyc' "$APPLE_PYTHON_DIR/python/" "$FW_DIR/python/"
+  rsync -a --exclude '__pycache__' --exclude '*.pyc' "$APPLE_PYTHON_DIR/PythonHost/" "$FW_DIR/PythonHost/"
   if [[ -f "$APPLE_PYTHON_DIR/runtime-version" ]]; then
     cp "$APPLE_PYTHON_DIR/runtime-version" "$FW_DIR/python-runtime-version"
   fi
   if [[ -f "$APPLE_PYTHON_DIR/LICENSE.python" ]]; then
     cp "$APPLE_PYTHON_DIR/LICENSE.python" "$FW_DIR/LICENSE.python"
+  elif [[ -f "$ROOT_DIR/Config/Python/LICENSE.python" ]]; then
+    cp "$ROOT_DIR/Config/Python/LICENSE.python" "$FW_DIR/LICENSE.python"
   fi
 else
   echo "ℹ️  未找到 ApplePython 运行时（$APPLE_PYTHON_DIR），本次构建仅包含 JVM/JAR 引擎"

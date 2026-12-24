@@ -100,15 +100,12 @@ final class TvboxPythonHost: @unchecked Sendable {
 
     private func prepareWorkerStageIfNeeded() {
         Self.stageLock.lock()
-        if Self.stagePrepared {
-            Self.stageLock.unlock()
-            return
-        }
-        Self.stageLock.unlock()
+        defer { Self.stageLock.unlock() }
+        if Self.stagePrepared { return }
 
         let env = ProcessInfo.processInfo.environment
         guard let lpHome = env["LP_HOME_PATH"], !lpHome.isEmpty else {
-            Self.stageLock.lock(); Self.stagePrepared = true; Self.stageLock.unlock()
+            Self.stagePrepared = true
             return
         }
         let sourceFrameworks = (resourcePath as NSString).appendingPathComponent("Frameworks")
@@ -116,7 +113,7 @@ final class TvboxPythonHost: @unchecked Sendable {
         // 分发证书模式：插件 Frameworks 已展平到 Gnoix.app/Frameworks，直接走 app fallback，无需暂存。
         guard fm.fileExists(atPath: sourceFrameworks),
               fm.fileExists(atPath: sourceFrameworks + "/Python.framework/Python") else {
-            Self.stageLock.lock(); Self.stagePrepared = true; Self.stageLock.unlock()
+            Self.stagePrepared = true
             return
         }
         let stageRoot = (lpHome as NSString).appendingPathComponent("Documents/GnoixWorkerStage/PythonRuntime")
@@ -157,9 +154,7 @@ final class TvboxPythonHost: @unchecked Sendable {
             try? version.write(toFile: marker, atomically: true, encoding: .utf8)
         }
         setenv("GNOIX_PYTHON_STAGE_ROOT", stageRoot, 1)
-        Self.stageLock.lock()
         Self.stagePrepared = true
-        Self.stageLock.unlock()
     }
 
     /// 必须在 >= 8MB 栈线程调用（首次加载 Python.framework / 初始化解释器）。

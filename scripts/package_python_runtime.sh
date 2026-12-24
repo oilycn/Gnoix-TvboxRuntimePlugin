@@ -34,7 +34,7 @@ done
 TAR="$OUT_DIR/ApplePython-ios.tar.gz"
 rm -f "$TAR"
 echo "📦 打包 ApplePython 运行时：$TAR"
-tar -czf "$TAR" -C "$SRC" .
+tar --exclude='__pycache__' --exclude='*.pyc' -czf "$TAR" -C "$SRC" .
 shasum -a 256 "$TAR" > "$OUT_DIR/ApplePython-ios.tar.gz.sha256"
 ls -lh "$TAR"
 cat "$OUT_DIR/ApplePython-ios.tar.gz.sha256"
