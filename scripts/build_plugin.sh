@@ -254,6 +254,9 @@ xcrun --sdk iphoneos clang++ \
 cp "$PLIST_SRC" "$FW_DIR/Info.plist"
 cp -R "$APPLE_RUNTIME_DIR/Resources/lib" "$FW_DIR/lib"
 cp -R "$APPLE_RUNTIME_DIR/Resources/JavaHost" "$FW_DIR/JavaHost"
+if [[ -f "$ROOT_DIR/Resources/JavaHost/slf4j-1.7-compat.jar" ]]; then
+  cp "$ROOT_DIR/Resources/JavaHost/slf4j-1.7-compat.jar" "$FW_DIR/JavaHost/lib/slf4j-1.7-compat.jar"
+fi
 if [[ -f "$APPLE_RUNTIME_DIR/runtime-version" ]]; then
   cp "$APPLE_RUNTIME_DIR/runtime-version" "$FW_DIR/runtime-version"
 fi

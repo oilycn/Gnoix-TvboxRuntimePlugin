@@ -63,3 +63,7 @@
 
 14. **ScriptAssets JS 库**
     - 许可：见 `Resources/ScriptAssets/LICENSE.assets` 及各库文件头（cheerio、crypto-js、pako、node-rsa、jsencrypt、模板等）
+
+15. **slf4j 1.7 兼容绑定（`Resources/JavaHost/slf4j-1.7-compat.jar`）**
+    - 许可：MIT（本仓库自写最小适配类）
+    - 用途：部分 TVBox JAR 插件（如 XPathFilter）直接调用 `org.slf4j.impl.StaticLoggerBinder.getSingleton()`；宿主使用 SLF4J 2.x，无该类，此兼容层将调用转发到宿主 SLF4J 2.x LoggerFactory。

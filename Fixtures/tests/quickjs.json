@@ -1,0 +1,11 @@
+{
+  "sites": [
+    {
+      "key": "test_quickjs",
+      "name": "测试 QuickJS 源",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/oilycn/Gnoix-TvboxRuntimePlugin/main/Fixtures/tests/quickjs_test.js",
+      "searchable": 1
+    }
+  ]
+}

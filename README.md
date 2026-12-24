@@ -78,6 +78,14 @@ GitHub Actions 也可以手动运行 `Build ApplePython Runtime (iOS)` 工作流
 ./scripts/package_node_runtime.sh
 ```
 
+### 2.7 内置测试源
+
+`Fixtures/tests/` 提供三类测试源订阅，推送到 GitHub 后可直接用 raw 地址导入：
+
+- `python.json`：Python 源（`python_test.py`）
+- `quickjs.json`：QuickJS JS 源（`quickjs_test.js`）
+- `test_catpaw/index.js.md5`：CatPawOpen 猫源 bundle
+
 ### 3. 构建并打包 `.gnoixplugin`
 
 需要本机已存在或可编译 `GnoixPluginKit.framework`（默认从 `../GNOIX` 查找，可用 `GNOIX_ROOT` 或 `PLUGINKIT_DIR` 覆盖）：

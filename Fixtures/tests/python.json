@@ -1,0 +1,11 @@
+{
+  "sites": [
+    {
+      "key": "test_python",
+      "name": "测试 Python 源",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/oilycn/Gnoix-TvboxRuntimePlugin/main/Fixtures/tests/python_test.py",
+      "searchable": 1
+    }
+  ]
+}

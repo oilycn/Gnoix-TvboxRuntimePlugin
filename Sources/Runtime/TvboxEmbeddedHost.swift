@@ -2554,6 +2554,20 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return nil
     }
 
+    private static func githubRawFallbackURL(_ raw: String) -> String? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["https://gh-proxy.com/", "https://mirror.ghproxy.com/", "https://ghproxy.net/"] where value.hasPrefix(prefix) {
+            value = String(value.dropFirst(prefix.count))
+            break
+        }
+        guard value.hasPrefix("https://github.com/") || value.hasPrefix("http://github.com/") else { return nil }
+        guard let range = value.range(of: "/raw/") else { return nil }
+        let ownerRepo = String(value[value.index(value.startIndex, offsetBy: "https://github.com/".count)..<range.lowerBound])
+        let path = String(value[range.upperBound...])
+        guard ownerRepo.split(separator: "/").count == 2 else { return nil }
+        return "https://raw.githubusercontent.com/\(ownerRepo)/\(path)"
+    }
+
     private func resolveJar(raw: String) throws -> URL {
         guard !raw.isEmpty else {
             throw NSError(domain: "TvboxRuntime", code: 1, userInfo: [NSLocalizedDescriptionKey: "请求缺少 spider/jar 地址"])
@@ -2599,30 +2613,55 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
         let dlStarted = Date().timeIntervalSince1970
         log("⬇️ 开始下载 JAR：\(urlString)")
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 60
-        request.setValue("okhttp/4.12.0", forHTTPHeaderField: "User-Agent")
-
-        let downloadSemaphore = DispatchSemaphore(value: 0)
+        var candidateURLs: [URL] = [url]
+        // gh-proxy 等 GitHub 镜像的 TLS 偶发失败时，自动追加 raw.githubusercontent.com 直连兜底。
+        if let fallback = Self.githubRawFallbackURL(urlString), fallback != urlString,
+           let fallbackURL = URL(string: fallback) {
+            candidateURLs.append(fallbackURL)
+        }
         var downloadedData: Data?
         var downloadError: Error?
-
-        let task = urlSession.dataTask(with: request) { data, response, error in
-            if let error {
-                downloadError = error
-            } else if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                downloadError = NSError(domain: "TvboxRuntime", code: http.statusCode,
-                                        userInfo: [NSLocalizedDescriptionKey: "下载 JAR 失败（HTTP \(http.statusCode)）"])
-            } else if let data {
-                downloadedData = data
-            } else {
-                downloadError = NSError(domain: "TvboxRuntime", code: 3, userInfo: [NSLocalizedDescriptionKey: "下载 JAR 返回空内容"])
+        let attempts = max(3, candidateURLs.count)
+        for attempt in 1...attempts {
+            let targetURL = candidateURLs[min(attempt - 1, candidateURLs.count - 1)]
+            var request = URLRequest(url: targetURL)
+            request.timeoutInterval = 60
+            request.setValue("okhttp/4.12.0", forHTTPHeaderField: "User-Agent")
+            request.setValue("*/*", forHTTPHeaderField: "Accept")
+            let downloadSemaphore = DispatchSemaphore(value: 0)
+            var attemptData: Data?
+            var attemptError: Error?
+            let task = urlSession.dataTask(with: request) { data, response, error in
+                if let error {
+                    attemptError = error
+                } else if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    attemptError = NSError(domain: "TvboxRuntime", code: http.statusCode,
+                                           userInfo: [NSLocalizedDescriptionKey: "下载 JAR 失败（HTTP \(http.statusCode)）"])
+                } else if let data {
+                    attemptData = data
+                } else {
+                    attemptError = NSError(domain: "TvboxRuntime", code: 3, userInfo: [NSLocalizedDescriptionKey: "下载 JAR 返回空内容"])
+                }
+                downloadSemaphore.signal()
             }
-            downloadSemaphore.signal()
+            task.resume()
+            downloadSemaphore.wait()
+            if let attemptError {
+                downloadError = attemptError
+                log("⚠️ JAR 下载失败（第 \(attempt)/\(attempts) 次，\(targetURL.host ?? "-")）：\(attemptError.localizedDescription)")
+                if attempt < attempts {
+                    Thread.sleep(forTimeInterval: 0.4)
+                    continue
+                }
+            } else if let attemptData {
+                downloadedData = attemptData
+                downloadError = nil
+                if attempt > 1 {
+                    log("✅ JAR 重试下载成功（第 \(attempt) 次）：\(targetURL.host ?? "-")")
+                }
+                break
+            }
         }
-        task.resume()
-        downloadSemaphore.wait()
-
         if let downloadError { throw downloadError }
         guard let data = downloadedData else {
             throw NSError(domain: "TvboxRuntime", code: 3, userInfo: [NSLocalizedDescriptionKey: "下载 JAR 失败"])
