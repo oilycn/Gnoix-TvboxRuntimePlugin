@@ -145,7 +145,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.2.3"
+        return "1.2.4"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
