@@ -107,7 +107,7 @@ public struct TvboxRuntimeSnapshot: Sendable {
 
 // MARK: - 大栈 JNI 调用器（必须 >= 8MB 栈，绝不能在 GCD 默认 512KB 线程上调用）
 
-private final class TvboxLargeStackRunner {
+final class TvboxLargeStackRunner {
     private static let stackSize = 8 * 1024 * 1024
 
     static func run<T>(name: String, work: @escaping () -> T) -> T {
@@ -145,7 +145,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.1.5"
+        return "1.2.0"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
@@ -358,6 +358,8 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     }
 
     // MARK: - 状态查询
+
+    public var hasPythonRuntime: Bool { TvboxPythonHost.shared.isAvailable }
 
     public var isAvailable: Bool {
         let fm = FileManager.default
@@ -900,6 +902,8 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             "javaDetail": detail,
             "progress": progressPayload(),
             "maxConcurrency": maxConcurrency,
+            "engines": hasPythonRuntime ? ["jar", "python"] : ["jar"],
+            "python": ["available": hasPythonRuntime],
             "queue": [
                 "active": stats.active,
                 "waiting": stats.waiting,
@@ -963,6 +967,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     // MARK: - 维护操作
 
     public func trimIfStarted() {
+        TvboxPythonHost.shared.trimIfStarted()
         guard isAvailable else { return }
         resourcePath.withCString { nativeRuntimeTrimIfStarted($0) }
     }
@@ -1024,6 +1029,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         }
         jarLock.unlock()
         try? fm.removeItem(at: sourcesFile)
+        TvboxPythonHost.shared.clearStorage()
     }
 
     private func calculateCacheBytes() -> Int64 {
@@ -1040,6 +1046,238 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return total
     }
 
+    // MARK: - 统一多引擎入口 /run（Python，后续可扩展 QuickJS / Node）
+
+    private static func errorJSON(_ message: String, code: String? = nil, extra: [String: Any] = [:]) -> Data {
+        var obj: [String: Any] = ["error": message]
+        if let code, !code.isEmpty { obj["errorCode"] = code }
+        for (k, v) in extra { obj[k] = v }
+        return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+    }
+
+    public func handleRun(
+        body: Data,
+        query: [String: String],
+        publicBase: String,
+        token: String,
+        isClientCancelled: (() -> Bool)? = nil
+    ) -> (status: Int, body: Data) {
+        guard let root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return (400, Self.errorJSON("请求体不是有效 JSON 对象"))
+        }
+        let engine = ((root["engine"] as? String) ?? query["engine"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard engine == "python" else {
+            return (400, Self.errorJSON("不支持的引擎：\(engine.isEmpty ? "未指定" : engine)"))
+        }
+        guard hasPythonRuntime else {
+            return (503, Self.errorJSON("本机未安装 Python 运行环境，请安装包含 PythonHost 的影核完整版"))
+        }
+
+        let source = root["source"] as? [String: Any] ?? [:]
+        let rawParams = root["params"] as? [String: Any] ?? [:]
+        var params: [String: String] = [:]
+        for (k, v) in rawParams {
+            if v is NSNull { continue }
+            params[k] = "\(v)"
+        }
+        let rid = ((root["rid"] as? String) ?? query["request"] ?? query["rid"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = ((source["key"] as? String)?.isEmpty == false ? (source["key"] as! String) : nil)
+            ?? ((source["name"] as? String) ?? "python")
+
+        var scriptURL = ((source["api"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawExt = ((source["ext"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var ext = rawExt
+        if scriptURL.lowercased().hasPrefix("py_"), Self.looksLikePythonURL(rawExt) {
+            scriptURL = rawExt
+            ext = ""
+        }
+        guard let scriptURLParsed = URL(string: scriptURL),
+              let scheme = scriptURLParsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return (400, Self.errorJSON("Python 源缺少有效的脚本地址", extra: ["engine": "python"]))
+        }
+        let key = ((source["key"] as? String) ?? displayName).trimmingCharacters(in: .whitespacesAndNewlines)
+        let origin = ((source["origin"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedTimeout = max(3, min(140, (root["timeout"] as? NSNumber)?.doubleValue ?? 60))
+        let action: String = {
+            if params["play"]?.isEmpty == false { return "play" }
+            if params["ids"]?.isEmpty == false { return "detail" }
+            if let wd = params["wd"], !wd.isEmpty { return "search(\(wd.prefix(24)))" }
+            if let t = params["t"], !t.isEmpty { return "category(\(t))" }
+            return "home"
+        }()
+
+        let started = Date().timeIntervalSince1970
+        log("➡️ Python 请求开始 [\(action)] key=\(displayName) api=\(scriptURL.prefix(120)) timeout=\(Int(requestedTimeout))s")
+
+        // 脚本下载与缓存不占用并发槽位，避免慢脚本源拖住 JAR/Python 请求队列。
+        let scriptPath: String
+        let digest: String
+        do {
+            let fetched = try TvboxPythonHost.shared.fetchScript(
+                urlString: scriptURL,
+                timeout: min(20, requestedTimeout)
+            )
+            scriptPath = fetched.path
+            digest = fetched.digest
+        } catch {
+            let elapsed = Date().timeIntervalSince1970 - started
+            let msg = error.localizedDescription
+            log("❌ Python 脚本下载失败 key=\(displayName)：\(msg)")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: msg)
+            return (502, Self.errorJSON("Python 脚本下载失败：\(msg)", code: "python_script_download", extra: ["engine": "python"]))
+        }
+
+        // 与 JAR 共享总并发上限，并按请求 rid 支持显式取消。
+        let explicitRID = rid
+        if !explicitRID.isEmpty, isRequestCancelled(explicitRID) {
+            clearRequestCancelled(explicitRID)
+            return (499, Data())
+        }
+        stateLock.lock()
+        queueStats.waiting += 1
+        stateLock.unlock()
+
+        var cancelledWhileQueued = false
+        while true {
+            if concurrencySemaphore.wait(timeout: .now() + 0.25) == .success { break }
+            let cancelledNow = isClientCancelled?() == true
+                || (!explicitRID.isEmpty && isRequestCancelled(explicitRID))
+            if cancelledNow {
+                cancelledWhileQueued = true
+                break
+            }
+        }
+        stateLock.lock()
+        queueStats.waiting = max(0, queueStats.waiting - 1)
+        if cancelledWhileQueued {
+            stateLock.unlock()
+            if !explicitRID.isEmpty { clearRequestCancelled(explicitRID) }
+            return (499, Data())
+        }
+        queueStats.active += 1
+        stateLock.unlock()
+
+        var released = false
+        func releaseSlot() {
+            guard !released else { return }
+            released = true
+            concurrencySemaphore.signal()
+            stateLock.lock()
+            queueStats.active = max(0, queueStats.active - 1)
+            stateLock.unlock()
+        }
+        defer {
+            releaseSlot()
+            if !explicitRID.isEmpty { clearRequestCancelled(explicitRID) }
+        }
+
+        let profilePaths = TvboxPythonHost.shared.profilePaths(
+            scriptURL: scriptURL,
+            key: key,
+            origin: origin,
+            digest: digest
+        )
+        let input: [String: Any] = [
+            "session": profilePaths.session,
+            "script": scriptPath,
+            "cache": profilePaths.cache.path,
+            "profile": profilePaths.profile.path,
+            "api": scriptURL,
+            "key": key,
+            "ext": ext,
+            "params": params,
+            "timeoutSeconds": requestedTimeout,
+            "request": explicitRID.isEmpty ? UUID().uuidString : explicitRID,
+            "drives": [String: String]()
+        ]
+        guard let inputData = try? JSONSerialization.data(withJSONObject: input),
+              let inputJSON = String(data: inputData, encoding: .utf8) else {
+            return (500, Self.errorJSON("构造 Python 请求 JSON 失败", extra: ["engine": "python"]))
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        var responseText: String?
+        TvboxLargeStackRunner.runAsync(name: "tvbox-py-\(String(input["request"] as? String ?? "").prefix(8))") {
+            responseText = TvboxPythonHost.shared.requestOnCurrentThread(inputJSON)
+            done.signal()
+        }
+
+        let requestID = input["request"] as? String ?? ""
+        let outerDeadline = Date().addingTimeInterval(requestedTimeout + 12)
+        while true {
+            let remaining = outerDeadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                TvboxPythonHost.shared.cancel(requestID: requestID)
+                let elapsed = Date().timeIntervalSince1970 - started
+                let msg = "Python 请求超时（\(Int(requestedTimeout))s）"
+                log("⏱ Python 请求超时 [\(action)] key=\(displayName)")
+                recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: msg)
+                return (504, Self.errorJSON(msg, code: "source_timeout", extra: ["engine": "python"]))
+            }
+            if done.wait(timeout: .now() + min(0.25, remaining)) == .success { break }
+            let cancelledNow = isClientCancelled?() == true
+                || (!explicitRID.isEmpty && isRequestCancelled(explicitRID))
+            if cancelledNow {
+                TvboxPythonHost.shared.cancel(requestID: requestID)
+                log("🛑 Python 请求已取消 [\(action)] key=\(displayName)")
+                return (499, Data())
+            }
+        }
+
+        let elapsed = Date().timeIntervalSince1970 - started
+        guard let responseText,
+              let responseData = responseText.data(using: .utf8),
+              let envelope = (try? JSONSerialization.jsonObject(with: responseData)) as? [String: Any] else {
+            let msg = "Python 运行时返回非 JSON"
+            log("❌ \(msg) [\(action)] key=\(displayName)")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: msg)
+            return (502, Self.errorJSON(msg, code: "python_invalid_response", extra: ["engine": "python"]))
+        }
+
+        if let errorObj = envelope["error"] {
+            let msg = "\(errorObj)"
+            let code = (envelope["errorCode"] as? String) ?? "python_error"
+            log("❌ Python 插件返回错误 [\(action)] key=\(displayName) (\(String(format: "%.2fs", elapsed)))：\(String(msg.prefix(240)))")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: msg.isEmpty ? "Python 插件请求失败" : msg)
+            var extra: [String: Any] = ["engine": "python"]
+            if let drive = envelope["drive"] { extra["drive"] = drive }
+            if let missing = envelope["missingClass"] { extra["missingClass"] = missing }
+            return (502, Self.errorJSON(msg.isEmpty ? "Python 插件请求失败" : msg, code: code, extra: extra))
+        }
+
+        var finalObject: Any = [String: Any]()
+        if let resultValue = envelope["result"], !(resultValue is NSNull) {
+            if let text = resultValue as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    if let parsed = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) {
+                        finalObject = parsed
+                    } else {
+                        finalObject = ["result": trimmed]
+                    }
+                }
+            } else {
+                finalObject = resultValue
+            }
+        }
+        recordEngineMetric(name: displayName, success: true, elapsed: elapsed)
+        guard JSONSerialization.isValidJSONObject(finalObject),
+              let outData = try? JSONSerialization.data(withJSONObject: finalObject) else {
+            return (200, Data("{}".utf8))
+        }
+        log("✅ Python 请求完成 [\(action)] key=\(displayName) (\(String(format: "%.2fs", elapsed))) bytes=\(outData.count)")
+        return (200, outData)
+    }
+
+    private static func looksLikePythonURL(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if lower.hasPrefix("py_") || lower.hasPrefix("python_") || lower.hasPrefix("python:") { return true }
+        return lower.range(of: #"\.py(?:$|[?#/])"#, options: .regularExpression) != nil
+    }
+
     // MARK: - 对外 /t4 执行入口（含缓存、并发合并、限流）
 
     /// 客户端取消请求：记录 rid 并立即通知 JavaHost 停止该请求，避免被取消的慢请求继续占用并发槽位。
@@ -1054,6 +1292,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             cancelledRequests = cancelledRequests.filter { $0.value >= cutoff }
         }
         stateLock.unlock()
+        TvboxPythonHost.shared.cancel(requestID: rid)
         let cancelJSON = "{\"command\":\"cancel\",\"request\":\(Self.jsonString(rid))}"
         let resources = resourcePath
         TvboxLargeStackRunner.runAsync(name: "tvbox-explicit-cancel") {
@@ -2132,6 +2371,11 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     private func recordMetric(query: [String: String], success: Bool, elapsed: Double, error: String = "") {
         let name = (query["key"]?.isEmpty == false ? query["key"] : query["api"])?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
+        recordEngineMetric(name: name, success: success, elapsed: elapsed, error: error)
+    }
+
+    internal func recordEngineMetric(name rawName: String, success: Bool, elapsed: Double, error: String = "") {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "unknown" : rawName
         let now = Date().timeIntervalSince1970
         var shouldSave = false
 

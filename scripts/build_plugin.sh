@@ -96,6 +96,8 @@ mkdir -p "$BUILD_DIR"
 
 OBJC_SRC="$ROOT_DIR/Sources/Native/TvboxAppleRuntime.m"
 OBJC_OBJ="$BUILD_DIR/TvboxAppleRuntime.o"
+PYTHON_SRC="$ROOT_DIR/Sources/Native/ApplePython.c"
+PYTHON_OBJ="$BUILD_DIR/ApplePython.o"
 SWIFT_SOURCES=()
 while IFS= read -r file; do
   SWIFT_SOURCES+=("$file")
@@ -113,6 +115,10 @@ if [[ "$SYNTAX_CHECK" -eq 1 ]]; then
     -DTVBOX_RUNTIME_STUB_NATIVE=1 \
     -I "$ROOT_DIR/Sources/Native" \
     -c "$OBJC_SRC" -o "$OBJC_OBJ"
+  xcrun --sdk iphoneos clang -target "$TARGET" -isysroot "$SDK_PATH" \
+    -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -I "$ROOT_DIR/Sources/Native" \
+    -c "$PYTHON_SRC" -o "$PYTHON_OBJ"
 
   echo "🧪 [2/2] 编译全部 Swift 源码（${#SWIFT_SOURCES[@]} 个文件，真机 arm64）..."
   xcrun --sdk iphoneos swiftc \
@@ -139,6 +145,10 @@ xcrun --sdk iphoneos clang -target "$TARGET" -isysroot "$SDK_PATH" \
   -I "$ROOT_DIR/Sources/Native" \
   -I "$APPLE_RUNTIME_DIR/include" \
   -c "$OBJC_SRC" -o "$OBJC_OBJ"
+xcrun --sdk iphoneos clang -target "$TARGET" -isysroot "$SDK_PATH" \
+  -O2 -Wall -Wextra -Wno-unused-parameter \
+  -I "$ROOT_DIR/Sources/Native" \
+  -c "$PYTHON_SRC" -o "$PYTHON_OBJ"
 
 echo "🔨 [2/4] 编译全部 Swift 源码（${#SWIFT_SOURCES[@]} 个文件）..."
 xcrun --sdk iphoneos swiftc \
@@ -210,6 +220,7 @@ xcrun --sdk iphoneos clang++ \
   -Wl,-export_dynamic \
   -Wl,-force_load,"$PATCHED_RUNTIME_LIB" \
   "$OBJC_OBJ" \
+  "$PYTHON_OBJ" \
   "$BUILD_DIR/TvboxRuntimePlugin-swift.o" \
   -F "$RESOLVED_PLUGINKIT_DIR" -framework GnoixPluginKit \
   -lz -liconv \
@@ -222,6 +233,23 @@ cp -R "$APPLE_RUNTIME_DIR/Resources/lib" "$FW_DIR/lib"
 cp -R "$APPLE_RUNTIME_DIR/Resources/JavaHost" "$FW_DIR/JavaHost"
 if [[ -f "$APPLE_RUNTIME_DIR/runtime-version" ]]; then
   cp "$APPLE_RUNTIME_DIR/runtime-version" "$FW_DIR/runtime-version"
+fi
+
+APPLE_PYTHON_DIR="${APPLE_PYTHON_DIR:-$ROOT_DIR/Vendor/ApplePython/iphoneos}"
+if [[ -d "$APPLE_PYTHON_DIR/Frameworks" && -d "$APPLE_PYTHON_DIR/python" && -d "$APPLE_PYTHON_DIR/PythonHost" ]]; then
+  echo "🐍 打包内嵌 Python 运行时（PythonHost + CPython 3.14 + module frameworks）..."
+  mkdir -p "$FW_DIR/Frameworks"
+  rsync -a "$APPLE_PYTHON_DIR/Frameworks/" "$FW_DIR/Frameworks/"
+  rsync -a "$APPLE_PYTHON_DIR/python/" "$FW_DIR/python/"
+  rsync -a "$APPLE_PYTHON_DIR/PythonHost/" "$FW_DIR/PythonHost/"
+  if [[ -f "$APPLE_PYTHON_DIR/runtime-version" ]]; then
+    cp "$APPLE_PYTHON_DIR/runtime-version" "$FW_DIR/python-runtime-version"
+  fi
+  if [[ -f "$APPLE_PYTHON_DIR/LICENSE.python" ]]; then
+    cp "$APPLE_PYTHON_DIR/LICENSE.python" "$FW_DIR/LICENSE.python"
+  fi
+else
+  echo "ℹ️  未找到 ApplePython 运行时（$APPLE_PYTHON_DIR），本次构建仅包含 JVM/JAR 引擎"
 fi
 
 HOTSPOT_SRC="${HOTSPOT21_DIR:-$ROOT_DIR/Vendor/HotSpot21/iphoneos}"
@@ -417,6 +445,7 @@ PY
     -import-objc-header "$ROOT_DIR/Sources/Native/TvboxAppleRuntime.h" \
     -o "$WORKER_BUILD_DIR/TvboxJITWorker-swift.o" \
     "$ROOT_DIR/Sources/Runtime/TvboxEmbeddedHost.swift" \
+    "$ROOT_DIR/Sources/Runtime/TvboxPythonHost.swift" \
     "$ROOT_DIR/Sources/Server/TvboxLoopbackHTTPServer.swift" \
     "$ROOT_DIR/Sources/Worker/TvboxJITWorkerMain.swift"
 
@@ -427,6 +456,7 @@ PY
     -install_name "@rpath/libTvboxJITWorker.dylib" \
     -Wl,-export_dynamic \
     "$WORKER_BUILD_DIR/TvboxJITRuntime.o" \
+    "$PYTHON_OBJ" \
     "$WORKER_BUILD_DIR/TvboxJITWorker-swift.o" \
     -framework Foundation -framework Security \
     -o "$HOTSPOT_DST/libTvboxJITWorker.dylib"
@@ -465,6 +495,7 @@ SYMBOLS_OUT="$(nm -gU "$FW_DIR/TvboxRuntimePlugin")"
 MISSING=0
 for sym in \
   _TVAppleRuntimeRequest \
+  _TVPythonRequest \
   _TVAppleRuntimeTrimIfStarted \
   _TVAppleRuntimeIsStarted \
   _TVAppleRuntimeHasFailed \

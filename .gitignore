@@ -23,3 +23,12 @@ xcuserdata/
 *.mobileprovision
 *.env
 !*.example.env
+
+# Local runtime artifacts
+Vendor/ApplePython/
+Vendor/NodeMobile/
+build/
+
+# Python bytecode
+__pycache__/
+*.pyc

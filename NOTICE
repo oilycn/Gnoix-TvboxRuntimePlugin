@@ -38,3 +38,17 @@
 8. **libffi 3.4.8**
    - 许可：MIT
    - 用途：OpenJDK Zero 与 JNA 所需的外部函数调用接口。
+
+9. **PythonHost / Embedded Python（来自 jo32/tvbox-silicon 固定提交）**
+   - 许可：GPL-3.0
+   - 用途：本仓库 `Runtime/PythonHost`、`Sources/Native/ApplePython.c` 适配自上游，用于在 iPhone / iPad 本机运行 TVBox Python 爬虫源。
+
+10. **CPython 3.14（Python-Apple-support b13，BeeWare）**
+    - 许可：PSF License Agreement
+    - 用途：iOS arm64 内嵌 Python 解释器与标准库。
+
+11. **Python 第三方库**（版本见 `Runtime/PythonHost/requirements.txt`）
+    - `requests` / `urllib3` / `certifi` / `charset-normalizer` / `idna`（Apache-2.0 / MIT / MPL-2.0 等）
+    - `beautifulsoup4` / `soupsieve` / `cssselect` / `pyquery` / `lxml`（MIT / BSD / ISC 等）
+    - `pycryptodome`（Public Domain / BSD-2-Clause）
+    - 其余纯 Python 依赖见 requirements 注释；完整许可见各包元数据。

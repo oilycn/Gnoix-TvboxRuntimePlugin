@@ -215,6 +215,11 @@ public struct TvboxRuntimeSettingsView: View {
             statusRow(title: "堆内存上限", value: "\(displayedHeapLimitMB) MB")
             statusRow(title: "并发上限", value: "\(displayedConcurrency)")
             statusRow(title: "并发设置", value: "\(maxConcurrency)")
+            statusRow(
+                title: "Python 引擎",
+                value: displayedPythonStatusText,
+                color: displayedPythonAvailable ? .green : .secondary
+            )
             statusRow(title: "插件版本", value: TvboxEmbeddedHost.serviceVersion)
             statusRow(title: "运行时版本", value: snapshot.runtimeVersion)
             statusRow(
@@ -396,7 +401,7 @@ public struct TvboxRuntimeSettingsView: View {
 
     private var footerSection: some View {
         Section {
-            Text("影核按 GPL-3.0 独立开源，仅绑定本机回环地址 127.0.0.1，不会触发局域网权限弹窗。支持独立 LiveProcess 子进程 HotSpot 21 真 JIT 与宿主内 OpenJDK Zero 免 JIT 双引擎，配合 AppCDS 共享类缓存与后台预热加速常用源加载。")
+            Text("影核按 GPL-3.0 独立开源，仅绑定本机回环地址 127.0.0.1，不会触发局域网权限弹窗。支持独立 LiveProcess 子进程 HotSpot 21 真 JIT / 宿主内 OpenJDK Zero 双 JVM 引擎（运行 JAR / DEX 源），并内嵌 CPython 3.14 + PythonHost 运行 Python 爬虫源。")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -464,6 +469,19 @@ public struct TvboxRuntimeSettingsView: View {
             return ((h["javaStarted"] as? Bool) ?? false) ? .green : .secondary
         }
         return snapshot.jvmFailed ? .red : (snapshot.jvmStarted ? .green : .secondary)
+    }
+
+    private var displayedPythonAvailable: Bool {
+        if activeMode == .hotspotJIT,
+           let python = remoteHealth?["python"] as? [String: Any],
+           let available = python["available"] as? Bool {
+            return available
+        }
+        return TvboxEmbeddedHost.shared.hasPythonRuntime
+    }
+
+    private var displayedPythonStatusText: String {
+        displayedPythonAvailable ? "已就绪（CPython 3.14）" : "未包含"
     }
 
     private var displayedConcurrency: Int {

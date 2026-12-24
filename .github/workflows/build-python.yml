@@ -1,0 +1,99 @@
+name: Build ApplePython Runtime (iOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '构建完成后发布/更新 GitHub Release'
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release 标签名（仅 publish_release=true 时生效，留空自动使用 python-runtime-<run_number>）'
+        required: false
+        type: string
+        default: ''
+  push:
+    tags:
+      - 'python-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apple-python-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-apple-python:
+    name: Build embedded CPython 3.14 PythonHost (iOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install build tools and Python 3.14
+        run: |
+          brew install python@3.14 autoconf automake libtool pkg-config
+          "$(brew --prefix python@3.14)/bin/python3.14" --version
+
+      - name: Cache ApplePython build downloads and wheels
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/apple-python/Python-3.14-iOS-support.b13.tar.gz
+            build/apple-python/iOS-3.14-b13
+            build/apple-python/sources
+            build/apple-python/wheels
+            build/apple-python/xml-iphoneos
+            build/apple-python/venv-iphoneos
+          key: apple-python-${{ runner.os }}-${{ hashFiles('Runtime/PythonHost/requirements.txt', 'scripts/build_apple_python.sh', 'scripts/build_apple_python_wheels.sh') }}
+          restore-keys: |
+            apple-python-${{ runner.os }}-
+
+      - name: Build ApplePython runtime
+        env:
+          HOST_PYTHON: /opt/homebrew/opt/python@3.14/bin/python3.14
+          JOBS: 4
+        run: |
+          ./scripts/build_apple_python.sh ios
+          ./scripts/package_python_runtime.sh
+
+      - name: Upload ApplePython artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ApplePython-ios
+          path: |
+            dist/ApplePython-ios.tar.gz
+            dist/ApplePython-ios.tar.gz.sha256
+          retention-days: 90
+
+      - name: Resolve release metadata
+        if: startsWith(github.ref, 'refs/tags/python-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        id: release_meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/python-v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="python-runtime-${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/python-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: "ApplePython iOS (${{ steps.release_meta.outputs.tag }})"
+          files: |
+            dist/ApplePython-ios.tar.gz
+            dist/ApplePython-ios.tar.gz.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: false

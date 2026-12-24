@@ -420,6 +420,25 @@ public final class TvboxLoopbackHTTPServer: @unchecked Sendable {
             return
         }
 
+        if path == "/run" && request.method == "POST" {
+            guard !request.body.isEmpty, request.body.count <= Self.maxBodyBytes,
+                  (try? JSONSerialization.jsonObject(with: request.body)) is [String: Any] else {
+                sendJSON(fd: fd, status: 400, object: ["error": "请求体为空、过大或非 JSON 对象"])
+                return
+            }
+            let publicBase = baseURLString ?? "http://127.0.0.1:\(port)"
+            let (status, body) = host.handleRun(
+                body: request.body,
+                query: query,
+                publicBase: publicBase,
+                token: authToken,
+                isClientCancelled: { Self.isClientDisconnected(fd: fd) }
+            )
+            if status == 499 { return }
+            sendRawJSON(fd: fd, status: status, body: body)
+            return
+        }
+
         if path == "/batch" && request.method == "POST" {
             guard !request.body.isEmpty, request.body.count <= Self.maxBodyBytes,
                   let bodyObj = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
