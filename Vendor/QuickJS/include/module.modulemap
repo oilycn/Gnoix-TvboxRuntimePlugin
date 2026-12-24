@@ -1,0 +1,4 @@
+module QuickJS {
+    header "TVScript.h"
+    export *
+}

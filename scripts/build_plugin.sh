@@ -98,6 +98,13 @@ OBJC_SRC="$ROOT_DIR/Sources/Native/TvboxAppleRuntime.m"
 OBJC_OBJ="$BUILD_DIR/TvboxAppleRuntime.o"
 PYTHON_SRC="$ROOT_DIR/Sources/Native/ApplePython.c"
 PYTHON_OBJ="$BUILD_DIR/ApplePython.o"
+QUICKJS_DIR="${QUICKJS_DIR:-$ROOT_DIR/Vendor/QuickJS}"
+QUICKJS_OBJS=()
+if [[ -d "$QUICKJS_DIR" && -f "$QUICKJS_DIR/include/TVScript.h" ]]; then
+  for src in quickjs.c libregexp.c libunicode.c dtoa.c TVScript.c; do
+    QUICKJS_OBJS+=("$BUILD_DIR/quickjs/${src%.c}.o")
+  done
+fi
 SWIFT_SOURCES=()
 while IFS= read -r file; do
   SWIFT_SOURCES+=("$file")
@@ -131,6 +138,7 @@ if [[ "$SYNTAX_CHECK" -eq 1 ]]; then
     -emit-object \
     -module-name TvboxRuntimePlugin \
     -F "$RESOLVED_PLUGINKIT_DIR" \
+    -I "$QUICKJS_DIR/include" \
     -import-objc-header "$ROOT_DIR/Sources/Native/TvboxAppleRuntime.h" \
     -o "$BUILD_DIR/TvboxRuntimePlugin-swift.o" \
     "${SWIFT_SOURCES[@]}"
@@ -150,6 +158,19 @@ xcrun --sdk iphoneos clang -target "$TARGET" -isysroot "$SDK_PATH" \
   -I "$ROOT_DIR/Sources/Native" \
   -c "$PYTHON_SRC" -o "$PYTHON_OBJ"
 
+if [[ ${#QUICKJS_OBJS[@]} -gt 0 ]]; then
+  echo "⚡ 编译 QuickJS-ng + TVScript ($(basename "$QUICKJS_DIR"))..."
+  mkdir -p "$BUILD_DIR/quickjs"
+  for src in quickjs.c libregexp.c libunicode.c dtoa.c TVScript.c; do
+    obj="$BUILD_DIR/quickjs/${src%.c}.o"
+    xcrun --sdk iphoneos clang -target "$TARGET" -isysroot "$SDK_PATH" \
+      -O2 -D_GNU_SOURCE -DQUICKJS_NG_BUILD -DNDEBUG -fno-strict-aliasing \
+      -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable -Wno-sign-compare \
+      -I "$QUICKJS_DIR" -I "$QUICKJS_DIR/include" \
+      -c "$QUICKJS_DIR/$src" -o "$obj"
+  done
+fi
+
 echo "🔨 [2/4] 编译全部 Swift 源码（${#SWIFT_SOURCES[@]} 个文件）..."
 xcrun --sdk iphoneos swiftc \
   -target "$TARGET" \
@@ -161,6 +182,7 @@ xcrun --sdk iphoneos swiftc \
   -emit-object \
   -module-name TvboxRuntimePlugin \
   -F "$RESOLVED_PLUGINKIT_DIR" \
+  -I "$QUICKJS_DIR/include" \
   -import-objc-header "$ROOT_DIR/Sources/Native/TvboxAppleRuntime.h" \
   -o "$BUILD_DIR/TvboxRuntimePlugin-swift.o" \
   "${SWIFT_SOURCES[@]}"
@@ -221,6 +243,7 @@ xcrun --sdk iphoneos clang++ \
   -Wl,-force_load,"$PATCHED_RUNTIME_LIB" \
   "$OBJC_OBJ" \
   "$PYTHON_OBJ" \
+  "${QUICKJS_OBJS[@]}" \
   "$BUILD_DIR/TvboxRuntimePlugin-swift.o" \
   -F "$RESOLVED_PLUGINKIT_DIR" -framework GnoixPluginKit \
   -lz -liconv \
@@ -233,6 +256,15 @@ cp -R "$APPLE_RUNTIME_DIR/Resources/lib" "$FW_DIR/lib"
 cp -R "$APPLE_RUNTIME_DIR/Resources/JavaHost" "$FW_DIR/JavaHost"
 if [[ -f "$APPLE_RUNTIME_DIR/runtime-version" ]]; then
   cp "$APPLE_RUNTIME_DIR/runtime-version" "$FW_DIR/runtime-version"
+fi
+
+if [[ -d "$ROOT_DIR/Resources/ScriptAssets" ]]; then
+  echo "⚡ 打包 QuickJS ScriptAssets（tvbox prelude + js/lib）..."
+  mkdir -p "$FW_DIR/ScriptAssets"
+  rsync -a "$ROOT_DIR/Resources/ScriptAssets/" "$FW_DIR/ScriptAssets/"
+  if [[ -f "$ROOT_DIR/Vendor/QuickJS/LICENSE" ]]; then
+    cp "$ROOT_DIR/Vendor/QuickJS/LICENSE" "$FW_DIR/ScriptAssets/LICENSE.quickjs"
+  fi
 fi
 
 NODE_HOST_SRC="$ROOT_DIR/Runtime/NodeHost"
@@ -475,11 +507,16 @@ PY
     -whole-module-optimization \
     -emit-object \
     -module-name TvboxJITWorker \
+    -I "$QUICKJS_DIR/include" \
     -import-objc-header "$ROOT_DIR/Sources/Native/TvboxAppleRuntime.h" \
     -o "$WORKER_BUILD_DIR/TvboxJITWorker-swift.o" \
     "$ROOT_DIR/Sources/Runtime/TvboxEmbeddedHost.swift" \
     "$ROOT_DIR/Sources/Runtime/TvboxPythonHost.swift" \
     "$ROOT_DIR/Sources/Runtime/TvboxNodeHost.swift" \
+    "$ROOT_DIR/Sources/Runtime/TvboxScriptShims.swift" \
+    "$ROOT_DIR/Sources/Runtime/TvboxScriptCrypto.swift" \
+    "$ROOT_DIR/Sources/Runtime/TvboxScriptRuntime.swift" \
+    "$ROOT_DIR/Sources/Runtime/TvboxScriptHost.swift" \
     "$ROOT_DIR/Sources/Server/TvboxLoopbackHTTPServer.swift" \
     "$ROOT_DIR/Sources/Worker/TvboxJITWorkerMain.swift"
 
@@ -491,15 +528,17 @@ PY
     -Wl,-export_dynamic \
     "$WORKER_BUILD_DIR/TvboxJITRuntime.o" \
     "$PYTHON_OBJ" \
+    "${QUICKJS_OBJS[@]}" \
     "$WORKER_BUILD_DIR/TvboxJITWorker-swift.o" \
-    -framework Foundation -framework Security \
+    -framework Foundation -framework Security -framework CoreFoundation \
     -o "$HOTSPOT_DST/libTvboxJITWorker.dylib"
 
-  if ! nm -gU "$HOTSPOT_DST/libTvboxJITWorker.dylib" | grep -q " _GnoixHeadlessWorkerMain$"; then
+  WORKER_SYMS="$(nm -gU "$HOTSPOT_DST/libTvboxJITWorker.dylib")"
+  if ! grep -q " _GnoixHeadlessWorkerMain$" <<< "$WORKER_SYMS"; then
     echo "❌ libTvboxJITWorker.dylib 缺少 _GnoixHeadlessWorkerMain 入口符号！" >&2
     exit 1
   fi
-  if ! nm -gU "$HOTSPOT_DST/libTvboxJITWorker.dylib" | grep -q " _GnoixTvboxHotSpotDumpCDSMain$"; then
+  if ! grep -q " _GnoixTvboxHotSpotDumpCDSMain$" <<< "$WORKER_SYMS"; then
     echo "❌ libTvboxJITWorker.dylib 缺少 _GnoixTvboxHotSpotDumpCDSMain 入口符号！" >&2
     exit 1
   fi

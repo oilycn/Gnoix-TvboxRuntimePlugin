@@ -10,6 +10,9 @@
   - JavaHost 与 TVBox Spider 接口
 - 内嵌 CPython 3.14 + 上游 `PythonHost`：
   - 支持 TVBox Type 3 `.py` / `py_` Python 爬虫源（`requests`、`lxml`、`bs4`、`pyquery`、`pycryptodome` 等）
+- 内嵌 QuickJS-ng + 上游 `ScriptRuntime` / `ScriptAssets`：
+  - 支持 TVBox JavaScript（drpy / drpy2 / drpyS 等）源，兼容 TVBox QuickJS 全局环境与 `lib/*` 资源
+  - 通过 `/run` `engine: "js"` 调用，与 Python / Node / JAR 共享本机回环服务、并发、取消与超时
 - 内嵌 nodejs-mobile 26 + 上游 `NodeHost`：
   - 支持 CatPawOpen（猫源）Node bundle，导入 `index.js` / `index.js.md5` 时通过 `/run` `engine=node` 展开 `/config` 视频源
   - 复用 NodeHost 的 worker 隔离、取消、超时与媒体代理，NodeMobile 在 Worker 进程中按需暂存到 LP 容器
@@ -31,7 +34,7 @@
 - [x] 发布 `v1.0.0` 到 GitHub Releases（附 `TvboxRuntimePlugin.gnoixplugin`、`AppleRuntime-ios.tar.gz`、`SHA256SUMS`）
 - [x] 内嵌 CPython 3.14 + PythonHost（`/run` `engine=python`，`.py` 源解析与取消/超时/本地代理）
 - [x] 复用上游 NodeHost + nodejs-mobile 26：支持 CatPawOpen（猫源）bundle，含 `/config` 源展开、`/run` `engine=node`、取消/超时/媒体代理地址
-- [ ] 复用上游 QuickJS JS 引擎（当前 JS 仍走影幕内置 JavaScriptCore 引擎）
+- [x] 复用上游 QuickJS-ng + ScriptRuntime + ScriptAssets：影核新增 `/run` `engine=js`，影幕 HTTP/HTTPS `.js` 源优先走 QuickJS，失败回退内置 JavaScriptCore 引擎
 - [ ] 在真机 iOS 17+ 联合实测反馈并持续迭代
 
 ## 使用流程

@@ -225,6 +225,11 @@ public struct TvboxRuntimeSettingsView: View {
                 value: displayedNodeStatusText,
                 color: displayedNodeAvailable ? .green : .secondary
             )
+            statusRow(
+                title: "JS 引擎",
+                value: displayedJSAvailable ? "已就绪（QuickJS）" : "未包含",
+                color: displayedJSAvailable ? .green : .secondary
+            )
             statusRow(title: "插件版本", value: TvboxEmbeddedHost.serviceVersion)
             statusRow(title: "运行时版本", value: snapshot.runtimeVersion)
             statusRow(
@@ -500,6 +505,15 @@ public struct TvboxRuntimeSettingsView: View {
 
     private var displayedNodeStatusText: String {
         displayedNodeAvailable ? "已就绪（NodeMobile 26）" : "未包含"
+    }
+
+    private var displayedJSAvailable: Bool {
+        if activeMode == .hotspotJIT,
+           let js = remoteHealth?["js"] as? [String: Any],
+           let available = js["available"] as? Bool {
+            return available
+        }
+        return TvboxEmbeddedHost.shared.hasJSRuntime
     }
 
     private var displayedConcurrency: Int {

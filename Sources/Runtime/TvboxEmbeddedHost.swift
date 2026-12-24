@@ -361,6 +361,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     public var hasPythonRuntime: Bool { TvboxPythonHost.shared.isAvailable }
     public var hasNodeRuntime: Bool { TvboxNodeHost.shared.isAvailable }
+    public var hasJSRuntime: Bool { TvboxScriptHost.shared.isAvailable }
 
     public var isAvailable: Bool {
         let fm = FileManager.default
@@ -907,10 +908,12 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
                 var list = ["jar"]
                 if hasPythonRuntime { list.append("python") }
                 if hasNodeRuntime { list.append("node") }
+                if hasJSRuntime { list.append("js") }
                 return list
             }(),
             "python": ["available": hasPythonRuntime],
             "node": ["available": hasNodeRuntime],
+            "js": ["available": hasJSRuntime],
             "queue": [
                 "active": stats.active,
                 "waiting": stats.waiting,
@@ -1075,11 +1078,14 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             return (400, Self.errorJSON("请求体不是有效 JSON 对象"))
         }
         let engine = ((root["engine"] as? String) ?? query["engine"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard engine == "python" || engine == "node" else {
+        guard engine == "python" || engine == "node" || engine == "js" else {
             return (400, Self.errorJSON("不支持的引擎：\(engine.isEmpty ? "未指定" : engine)"))
         }
         if engine == "node" {
             return handleRunNode(root: root, query: query, isClientCancelled: isClientCancelled)
+        }
+        if engine == "js" {
+            return handleRunJS(root: root, query: query, isClientCancelled: isClientCancelled)
         }
         guard hasPythonRuntime else {
             return (503, Self.errorJSON("本机未安装 Python 运行环境，请安装包含 PythonHost 的影核完整版"))
@@ -1440,6 +1446,110 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         }
         log("✅ Node 请求完成 [\(action)] key=\(displayName) (\(String(format: "%.2fs", elapsed))) bytes=\(outData.count)")
         return (200, outData)
+    }
+
+    private func handleRunJS(
+        root: [String: Any],
+        query: [String: String],
+        isClientCancelled: (() -> Bool)?
+    ) -> (status: Int, body: Data) {
+        guard hasJSRuntime else {
+            return (503, Self.errorJSON("本机未安装 QuickJS 脚本引擎，请更新影核运行时"))
+        }
+        let source = root["source"] as? [String: Any] ?? [:]
+        let rawParams = root["params"] as? [String: Any] ?? [:]
+        var params: [String: String] = [:]
+        for (k, v) in rawParams {
+            if v is NSNull { continue }
+            params[k] = "\(v)"
+        }
+        let rid = ((root["rid"] as? String) ?? query["request"] ?? query["rid"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = ((source["key"] as? String)?.isEmpty == false ? (source["key"] as! String) : nil)
+            ?? ((source["name"] as? String) ?? "js")
+        let scriptURL = ((source["api"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = ((source["ext"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let origin = ((source["origin"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = ((source["key"] as? String) ?? displayName).trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedTimeout = max(3, min(120, (root["timeout"] as? NSNumber)?.doubleValue ?? 60))
+        let action: String = {
+            if params["play"]?.isEmpty == false { return "play" }
+            if params["ids"]?.isEmpty == false { return "detail" }
+            if let wd = params["wd"], !wd.isEmpty { return "search(\(wd.prefix(24)))" }
+            if let t = params["t"], !t.isEmpty { return "category(\(t))" }
+            return "home"
+        }()
+        let started = Date().timeIntervalSince1970
+        log("➡️ JS 请求开始 [\(action)] key=\(displayName) timeout=\(Int(requestedTimeout))s")
+
+        let explicitRID = rid
+        if !explicitRID.isEmpty, isRequestCancelled(explicitRID) {
+            clearRequestCancelled(explicitRID)
+            return (499, Data())
+        }
+        stateLock.lock(); queueStats.waiting += 1; stateLock.unlock()
+        var cancelledWhileQueued = false
+        while true {
+            if concurrencySemaphore.wait(timeout: .now() + 0.25) == .success { break }
+            let cancelledNow = isClientCancelled?() == true
+                || (!explicitRID.isEmpty && isRequestCancelled(explicitRID))
+            if cancelledNow { cancelledWhileQueued = true; break }
+        }
+        stateLock.lock(); queueStats.waiting = max(0, queueStats.waiting - 1)
+        if cancelledWhileQueued {
+            stateLock.unlock()
+            if !explicitRID.isEmpty { clearRequestCancelled(explicitRID) }
+            return (499, Data())
+        }
+        queueStats.active += 1
+        stateLock.unlock()
+        var released = false
+        func releaseSlot() {
+            guard !released else { return }
+            released = true
+            concurrencySemaphore.signal()
+            stateLock.lock(); queueStats.active = max(0, queueStats.active - 1); stateLock.unlock()
+        }
+        defer {
+            releaseSlot()
+            if !explicitRID.isEmpty { clearRequestCancelled(explicitRID) }
+        }
+
+        let result = TvboxScriptHost.shared.perform(
+            api: scriptURL,
+            key: key,
+            ext: ext,
+            params: params,
+            origin: origin,
+            timeout: requestedTimeout,
+            shouldCancel: { [weak self] in
+                guard let self else { return true }
+                return isClientCancelled?() == true
+                    || (!explicitRID.isEmpty && self.isRequestCancelled(explicitRID))
+            }
+        )
+        let elapsed = Date().timeIntervalSince1970 - started
+        if result.cancelled {
+            log("🛑 JS 请求已取消 [\(action)] key=\(displayName)")
+            return (499, Data())
+        }
+        if result.timedOut {
+            let msg = "JavaScript 请求超时（\(Int(requestedTimeout))s）"
+            log("⏱ JS 请求超时 [\(action)] key=\(displayName)")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: msg)
+            return (504, Self.errorJSON(msg, code: "source_timeout", extra: ["engine": "js"]))
+        }
+        if let message = result.error {
+            log("❌ JS 请求失败 [\(action)] key=\(displayName) (\(String(format: "%.2fs", elapsed)))：\(String(message.prefix(240)))")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: message)
+            return (502, Self.errorJSON(message, code: "script_error", extra: ["engine": "js"]))
+        }
+        guard let data = result.data, !data.isEmpty else {
+            return (502, Self.errorJSON("JavaScript 返回空结果", code: "script_error", extra: ["engine": "js"]))
+        }
+        recordEngineMetric(name: displayName, success: true, elapsed: elapsed)
+        log("✅ JS 请求完成 [\(action)] key=\(displayName) (\(String(format: "%.2fs", elapsed))) bytes=\(data.count)")
+        return (200, data)
     }
 
     private static func looksLikePythonURL(_ raw: String) -> Bool {

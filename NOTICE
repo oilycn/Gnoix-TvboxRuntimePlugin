@@ -56,3 +56,10 @@
 12. **NodeHost / nodejs-mobile（来自 jo32/tvbox-silicon 固定提交与 jo32/nodejs-mobile v26.13.0-tvbox.2）**
     - 许可：GPL-3.0（NodeHost）/ Node.js License（Node.js 26 LTS 及其内嵌依赖）
     - 用途：`Runtime/NodeHost` 用于运行 CatPawOpen（猫源）Node bundle；`NodeMobile.framework` 为 iOS arm64 预编译 Node.js 运行时。
+
+13. **QuickJS-ng v0.17.0 + TVScript（来自 jo32/tvbox-silicon 固定提交）**
+    - 许可：MIT
+    - 用途：`Vendor/QuickJS`、`Sources/Runtime/TvboxScriptRuntime.swift` / `TvboxScriptCrypto.swift` / `TvboxScriptShims.swift` 用于在影核内运行 TVBox JavaScript（drpy 等）源；`ScriptAssets` 为上游 TVBox JS 运行环境与标准库。
+
+14. **ScriptAssets JS 库**
+    - 许可：见 `Resources/ScriptAssets/LICENSE.assets` 及各库文件头（cheerio、crypto-js、pako、node-rsa、jsencrypt、模板等）
