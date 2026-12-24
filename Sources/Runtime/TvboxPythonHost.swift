@@ -26,7 +26,7 @@ final class TvboxPythonHost: @unchecked Sendable {
 
     private let cacheLock = NSLock()
     private var scriptCache: [String: CachedScript] = [:]
-    private let scriptCacheTTL: TimeInterval = 600
+    private let scriptCacheTTL: TimeInterval = 1800
     private let maxScriptBytes = 16 * 1024 * 1024
     private let session: URLSession
     private let startedLock = NSLock()

@@ -35,7 +35,7 @@ final class TvboxNodeHost: @unchecked Sendable {
 
     private let cacheLock = NSLock()
     private var bundleCache: [String: CachedBundle] = [:]
-    private let bundleCacheTTL: TimeInterval = 600
+    private let bundleCacheTTL: TimeInterval = 3600
     private let maxBundleBytes = 32 * 1024 * 1024
     private let session: URLSession
 

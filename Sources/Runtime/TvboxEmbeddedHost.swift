@@ -145,7 +145,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return "1.2.4"
+        return "1.2.5"
     }()
 
     private static let autoPrewarmDefaultsKey = "TvboxRuntime.AutoPrewarmJVM"
@@ -246,6 +246,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     private var jarsDir: URL
     private var runtimesDir: URL
     private var sitesDir: URL
+    private var extCacheDir: URL
     private var metricsFile: URL
     private var sourcesFile: URL
 
@@ -259,11 +260,12 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         self.jarsDir = storageRoot.appendingPathComponent("jars", isDirectory: true)
         self.runtimesDir = storageRoot.appendingPathComponent("runtimes", isDirectory: true)
         self.sitesDir = storageRoot.appendingPathComponent("sites", isDirectory: true)
+        self.extCacheDir = storageRoot.appendingPathComponent("ext-cache", isDirectory: true)
         self.metricsFile = storageRoot.appendingPathComponent("metrics.json")
         self.sourcesFile = storageRoot.appendingPathComponent("last_sources.json")
         stateLock.unlock()
 
-        for dir in [storageRoot, workerLogsDir, jarsDir, runtimesDir, sitesDir] {
+        for dir in [storageRoot, workerLogsDir, jarsDir, runtimesDir, sitesDir, extCacheDir] {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         loadMetrics()
@@ -312,10 +314,11 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         self.jarsDir = root.appendingPathComponent("jars", isDirectory: true)
         self.runtimesDir = root.appendingPathComponent("runtimes", isDirectory: true)
         self.sitesDir = root.appendingPathComponent("sites", isDirectory: true)
+        self.extCacheDir = root.appendingPathComponent("ext-cache", isDirectory: true)
         self.metricsFile = root.appendingPathComponent("metrics.json")
         self.sourcesFile = root.appendingPathComponent("last_sources.json")
 
-        for dir in [root, workerLogsDir, jarsDir, runtimesDir, sitesDir] {
+        for dir in [root, workerLogsDir, jarsDir, runtimesDir, sitesDir, extCacheDir] {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         var resourceValues = URLResourceValues()
@@ -1135,7 +1138,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         do {
             let fetched = try TvboxPythonHost.shared.fetchScript(
                 urlString: scriptURL,
-                timeout: min(20, requestedTimeout)
+                timeout: min(30, requestedTimeout)
             )
             scriptPath = fetched.path
             digest = fetched.digest
@@ -1330,7 +1333,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         let bundlePath: String
         let apiURL: String
         do {
-            let fetched = try TvboxNodeHost.shared.fetchBundle(urlString: bundleURL, timeout: min(20, requestedTimeout))
+            let fetched = try TvboxNodeHost.shared.fetchBundle(urlString: bundleURL, timeout: min(45, requestedTimeout))
             bundlePath = fetched.path
             apiURL = fetched.apiURL
         } catch {
@@ -2482,7 +2485,8 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     private func buildInputPayload(query: [String: String], api: String, jarPath: URL, requestID: String, deadline: Int, runtimeGeneration: Int = 0) -> [String: Any] {
         let key = (query["key"] ?? query["siteKey"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let ext = query["ext"] ?? ""
+        let rawExt = query["ext"] ?? ""
+        let ext = Self.prefetchXPathExtIfNeeded(api: api, ext: rawExt, deadline: deadline, cacheDir: extCacheDir)
         // 使用 JAR 文件名而非绝对路径做哈希，避免 iOS 覆盖安装导致容器 UUID 变更时转译缓存失效。
         let jarHash = Self.sha256Hex(jarPath.lastPathComponent)
         // 恢复时递增 runtime 代际键以强制 InProcessHost 重建全新 ClassLoader/SharedPluginRuntime，
@@ -2825,11 +2829,86 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return value
     }
 
+    /// XPathFilter（csp_XPathFilter）的 ext 通常是远端 JSON 配置 URL。插件内部用 OkHttp 拉取一次，
+    /// 网络偶发失败时不会重试，随后 homeContent 直接 NPE（this.b is null）。这里用宿主 URLSession
+    /// 提前拉取并落盘缓存：成功则直接把 JSON 文本作为 ext 传入（XPath 支持非 http 时按 JSON 解析），
+    /// 失败则优先回退上次成功的缓存，仍失败才把原始 URL 交给插件自行处理。
+    private static func prefetchXPathExtIfNeeded(api: String, ext: String, deadline: Int, cacheDir: URL) -> String {
+        guard api.caseInsensitiveCompare("csp_XPathFilter") == .orderedSame else { return ext }
+        let trimmed = ext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") else { return ext }
+        guard let url = URL(string: trimmed) else { return ext }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let cacheFile = cacheDir.appendingPathComponent("\(sha256Hex(trimmed)).json")
+        let now = Date()
+        if let attrs = try? fm.attributesOfItem(atPath: cacheFile.path),
+           let modified = attrs[.modificationDate] as? Date,
+           now.timeIntervalSince(modified) < 86_400,
+           let data = try? Data(contentsOf: cacheFile),
+           let text = String(data: data, encoding: .utf8),
+           !text.isEmpty {
+            return text
+        }
+        let singleTimeout = max(3.0, min(8.0, Double(max(deadline, 10)) / 6.0))
+        let session = URLSession(configuration: {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = singleTimeout
+            config.timeoutIntervalForResource = singleTimeout
+            config.connectionProxyDictionary = [:]
+            config.httpMaximumConnectionsPerHost = 2
+            return config
+        }())
+        defer { session.finishTasksAndInvalidate() }
+        for attempt in 1...3 {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = singleTimeout
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            request.setValue("application/json,text/plain,*/*", forHTTPHeaderField: "Accept")
+            let semaphore = DispatchSemaphore(value: 0)
+            var body: Data?
+            var failure: Error?
+            session.dataTask(with: request) { data, response, error in
+                defer { semaphore.signal() }
+                if let error { failure = error; return }
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    failure = NSError(domain: "TvboxExt", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+                    return
+                }
+                body = data
+            }.resume()
+            _ = semaphore.wait(timeout: .now() + singleTimeout + 2)
+            if let body, !body.isEmpty, body.count <= 2 * 1024 * 1024,
+               (try? JSONSerialization.jsonObject(with: body)) != nil,
+               let text = String(data: body, encoding: .utf8), !text.isEmpty {
+                try? body.write(to: cacheFile, options: .atomic)
+                return text
+            }
+            if failure != nil, attempt < 3 {
+                Thread.sleep(forTimeInterval: 0.4)
+            }
+        }
+        if let data = try? Data(contentsOf: cacheFile),
+           let text = String(data: data, encoding: .utf8), !text.isEmpty {
+            return text
+        }
+        return ext
+    }
+
     private static func sanitize(_ name: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
-        let cleaned = name.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        let result = String(cleaned.prefix(80))
-        return result.isEmpty ? "site" : result
+        // JavaHost 运行在 sun.jnu.encoding=US-ASCII 的 JVM 中，Path.of(cache) 遇到中文等非 ASCII
+        // 字符会抛 InvalidPathException（如 csp_xpath_大师兄 / 曼波动漫）。这里只保留 ASCII
+        // 文件名安全字符，并在发生替换时追加原始 key 的短哈希，避免 "_" 折叠后不同源撞目录。
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        let scalars = Array(name.unicodeScalars)
+        let cleaned = scalars.map { allowed.contains($0) ? Character($0) : "_" }
+        var result = String(cleaned.prefix(70))
+        let changed = scalars.contains { !allowed.contains($0) }
+        if changed {
+            result += "-" + String(sha256Hex(name).prefix(12))
+        }
+        if result.isEmpty || result == "-" { result = "site" }
+        return result
     }
 
     private static func sha256Hex(_ text: String) -> String {
