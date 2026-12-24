@@ -10,6 +10,9 @@
   - JavaHost 与 TVBox Spider 接口
 - 内嵌 CPython 3.14 + 上游 `PythonHost`：
   - 支持 TVBox Type 3 `.py` / `py_` Python 爬虫源（`requests`、`lxml`、`bs4`、`pyquery`、`pycryptodome` 等）
+- 内嵌 nodejs-mobile 26 + 上游 `NodeHost`：
+  - 支持 CatPawOpen（猫源）Node bundle，导入 `index.js` / `index.js.md5` 时通过 `/run` `engine=node` 展开 `/config` 视频源
+  - 复用 NodeHost 的 worker 隔离、取消、超时与媒体代理，NodeMobile 在 Worker 进程中按需暂存到 LP 容器
   - 通过统一 `POST /run`（`engine: "python"`）调用，与 JAR 共享本机回环服务、取消、超时与并发控制
   - 支持插件内嵌 `Frameworks/`（开发证书）与宿主展平到 `App/Frameworks/`（分发证书）两种加载布局
 - 插件启动后在本机 `127.0.0.1`（默认 `9981`，被占用自动回退随机端口）暴露与本机桥接兼容的 HTTP 接口（`/health`、`/t4`、`/batch`、`/run`、`/warm`、`/metrics`、`/metrics/reset`、`/cancel`、`/upstream/*`），仅绑定回环地址，不会触发本地网络权限弹窗
@@ -27,7 +30,8 @@
 - [x] 正式链接生成 `TvboxRuntimePlugin.gnoixplugin` 并通过架构 / 依赖 / 22 个关键导出符号审计
 - [x] 发布 `v1.0.0` 到 GitHub Releases（附 `TvboxRuntimePlugin.gnoixplugin`、`AppleRuntime-ios.tar.gz`、`SHA256SUMS`）
 - [x] 内嵌 CPython 3.14 + PythonHost（`/run` `engine=python`，`.py` 源解析与取消/超时/本地代理）
-- [ ] 复用上游 QuickJS JS 引擎与 CatPawOpen NodeHost
+- [x] 复用上游 NodeHost + nodejs-mobile 26：支持 CatPawOpen（猫源）bundle，含 `/config` 源展开、`/run` `engine=node`、取消/超时/媒体代理地址
+- [ ] 复用上游 QuickJS JS 引擎（当前 JS 仍走影幕内置 JavaScriptCore 引擎）
 - [ ] 在真机 iOS 17+ 联合实测反馈并持续迭代
 
 ## 使用流程
@@ -63,6 +67,13 @@ HOST_PYTHON=/opt/homebrew/opt/python@3.14/bin/python3.14 ./scripts/build_apple_p
 ```
 
 GitHub Actions 也可以手动运行 `Build ApplePython Runtime (iOS)` 工作流获取 `ApplePython-ios.tar.gz` 产物。
+
+### 2.6 准备 NodeMobile 运行时（猫源，可选）
+
+```bash
+./scripts/fetch_node_mobile.sh
+./scripts/package_node_runtime.sh
+```
 
 ### 3. 构建并打包 `.gnoixplugin`
 

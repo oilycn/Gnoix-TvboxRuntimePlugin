@@ -360,6 +360,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
     // MARK: - 状态查询
 
     public var hasPythonRuntime: Bool { TvboxPythonHost.shared.isAvailable }
+    public var hasNodeRuntime: Bool { TvboxNodeHost.shared.isAvailable }
 
     public var isAvailable: Bool {
         let fm = FileManager.default
@@ -902,8 +903,14 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             "javaDetail": detail,
             "progress": progressPayload(),
             "maxConcurrency": maxConcurrency,
-            "engines": hasPythonRuntime ? ["jar", "python"] : ["jar"],
+            "engines": {
+                var list = ["jar"]
+                if hasPythonRuntime { list.append("python") }
+                if hasNodeRuntime { list.append("node") }
+                return list
+            }(),
             "python": ["available": hasPythonRuntime],
+            "node": ["available": hasNodeRuntime],
             "queue": [
                 "active": stats.active,
                 "waiting": stats.waiting,
@@ -968,6 +975,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
 
     public func trimIfStarted() {
         TvboxPythonHost.shared.trimIfStarted()
+        TvboxNodeHost.shared.trim()
         guard isAvailable else { return }
         resourcePath.withCString { nativeRuntimeTrimIfStarted($0) }
     }
@@ -1030,6 +1038,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         jarLock.unlock()
         try? fm.removeItem(at: sourcesFile)
         TvboxPythonHost.shared.clearStorage()
+        TvboxNodeHost.shared.clearStorage()
     }
 
     private func calculateCacheBytes() -> Int64 {
@@ -1066,8 +1075,11 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
             return (400, Self.errorJSON("请求体不是有效 JSON 对象"))
         }
         let engine = ((root["engine"] as? String) ?? query["engine"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard engine == "python" else {
+        guard engine == "python" || engine == "node" else {
             return (400, Self.errorJSON("不支持的引擎：\(engine.isEmpty ? "未指定" : engine)"))
+        }
+        if engine == "node" {
+            return handleRunNode(root: root, query: query, isClientCancelled: isClientCancelled)
         }
         guard hasPythonRuntime else {
             return (503, Self.errorJSON("本机未安装 Python 运行环境，请安装包含 PythonHost 的影核完整版"))
@@ -1271,6 +1283,165 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         return (200, outData)
     }
 
+    private func handleRunNode(
+        root: [String: Any],
+        query: [String: String],
+        isClientCancelled: (() -> Bool)?
+    ) -> (status: Int, body: Data) {
+        guard hasNodeRuntime else {
+            return (503, Self.errorJSON("本机未安装 Node 运行环境，请安装包含 NodeMobile 的影核完整版"))
+        }
+        let source = root["source"] as? [String: Any] ?? [:]
+        let rawParams = root["params"] as? [String: Any] ?? [:]
+        var params: [String: String] = [:]
+        for (k, v) in rawParams {
+            if v is NSNull { continue }
+            params[k] = "\(v)"
+        }
+        let catPawPath = ((source["catPawOpen"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !catPawPath.isEmpty { params["catPawOpen"] = catPawPath }
+        let rid = ((root["rid"] as? String) ?? query["request"] ?? query["rid"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = ((source["key"] as? String)?.isEmpty == false ? (source["key"] as! String) : nil)
+            ?? ((source["name"] as? String) ?? "node")
+        let bundleURL = ((source["api"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let origin = ((source["origin"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bundleURL.isEmpty else {
+            return (400, Self.errorJSON("Node 源缺少 CatPawOpen bundle 地址", extra: ["engine": "node"]))
+        }
+        let requestedTimeout = max(3, min(140, (root["timeout"] as? NSNumber)?.doubleValue ?? 60))
+        let action: String = {
+            if params["catConfig"] != nil { return "config" }
+            if params["play"]?.isEmpty == false { return "play" }
+            if params["ids"]?.isEmpty == false { return "detail" }
+            if let wd = params["wd"], !wd.isEmpty { return "search(\(wd.prefix(24)))" }
+            if let t = params["t"], !t.isEmpty { return "category(\(t))" }
+            return "home"
+        }()
+        let started = Date().timeIntervalSince1970
+        log("➡️ Node 请求开始 [\(action)] key=\(displayName) api=\(bundleURL.prefix(120)) timeout=\(Int(requestedTimeout))s")
+
+        let bundlePath: String
+        let apiURL: String
+        do {
+            let fetched = try TvboxNodeHost.shared.fetchBundle(urlString: bundleURL, timeout: min(20, requestedTimeout))
+            bundlePath = fetched.path
+            apiURL = fetched.apiURL
+        } catch {
+            let elapsed = Date().timeIntervalSince1970 - started
+            let msg = error.localizedDescription
+            log("❌ Node bundle 下载失败 key=\(displayName)：\(msg)")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: msg)
+            return (502, Self.errorJSON("CatPawOpen bundle 下载失败：\(msg)", code: "node_bundle_download", extra: ["engine": "node"]))
+        }
+
+        let explicitRID = rid
+        if !explicitRID.isEmpty, isRequestCancelled(explicitRID) {
+            clearRequestCancelled(explicitRID)
+            return (499, Data())
+        }
+        stateLock.lock()
+        queueStats.waiting += 1
+        stateLock.unlock()
+        var cancelledWhileQueued = false
+        while true {
+            if concurrencySemaphore.wait(timeout: .now() + 0.25) == .success { break }
+            let cancelledNow = isClientCancelled?() == true
+                || (!explicitRID.isEmpty && isRequestCancelled(explicitRID))
+            if cancelledNow { cancelledWhileQueued = true; break }
+        }
+        stateLock.lock()
+        queueStats.waiting = max(0, queueStats.waiting - 1)
+        if cancelledWhileQueued {
+            stateLock.unlock()
+            if !explicitRID.isEmpty { clearRequestCancelled(explicitRID) }
+            return (499, Data())
+        }
+        queueStats.active += 1
+        stateLock.unlock()
+        var released = false
+        func releaseSlot() {
+            guard !released else { return }
+            released = true
+            concurrencySemaphore.signal()
+            stateLock.lock()
+            queueStats.active = max(0, queueStats.active - 1)
+            stateLock.unlock()
+        }
+        defer {
+            releaseSlot()
+            if !explicitRID.isEmpty { clearRequestCancelled(explicitRID) }
+        }
+
+        let profile = TvboxNodeHost.shared.profileDirectory(bundleAPI: apiURL, origin: origin)
+        let operationID = explicitRID.isEmpty ? UUID().uuidString : explicitRID
+        let result = TvboxNodeHost.shared.call(
+            bundlePath: bundlePath,
+            api: apiURL,
+            profile: profile,
+            params: params,
+            operationID: operationID,
+            timeout: requestedTimeout,
+            shouldCancel: { [weak self] in
+                guard let self else { return true }
+                return isClientCancelled?() == true
+                    || (!explicitRID.isEmpty && self.isRequestCancelled(explicitRID))
+            }
+        )
+        let elapsed = Date().timeIntervalSince1970 - started
+        if result.cancelled {
+            log("🛑 Node 请求已取消 [\(action)] key=\(displayName)")
+            return (499, Data())
+        }
+        if result.timedOut {
+            let msg = "Node 请求超时（\(Int(requestedTimeout))s）"
+            log("⏱ Node 请求超时 [\(action)] key=\(displayName)")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: msg)
+            return (504, Self.errorJSON(msg, code: "source_timeout", extra: ["engine": "node"]))
+        }
+        if let message = result.errorMessage {
+            log("❌ Node 请求失败 [\(action)] key=\(displayName) (\(String(format: "%.2fs", elapsed)))：\(String(message.prefix(240)))")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: message)
+            return (502, Self.errorJSON(message, code: "node_error", extra: ["engine": "node"]))
+        }
+        guard let data = result.data,
+              let envelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            let msg = "Node 运行时返回非 JSON"
+            log("❌ \(msg) [\(action)] key=\(displayName)")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: msg)
+            return (502, Self.errorJSON(msg, code: "node_invalid_response", extra: ["engine": "node"]))
+        }
+        if let errorObj = envelope["error"] {
+            let msg = "\(errorObj)"
+            let code = (envelope["errorCode"] as? String) ?? "node_error"
+            log("❌ Node 插件返回错误 [\(action)] key=\(displayName) (\(String(format: "%.2fs", elapsed)))：\(String(msg.prefix(240)))")
+            recordEngineMetric(name: displayName, success: false, elapsed: elapsed, error: msg.isEmpty ? "Node 插件请求失败" : msg)
+            return (502, Self.errorJSON(msg.isEmpty ? "Node 插件请求失败" : msg, code: code, extra: ["engine": "node"]))
+        }
+        var finalObject: Any = [String: Any]()
+        if let resultValue = envelope["result"], !(resultValue is NSNull) {
+            if let text = resultValue as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    if let parsed = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) {
+                        finalObject = parsed
+                    } else {
+                        finalObject = ["result": trimmed]
+                    }
+                }
+            } else {
+                finalObject = resultValue
+            }
+        }
+        recordEngineMetric(name: displayName, success: true, elapsed: elapsed)
+        guard JSONSerialization.isValidJSONObject(finalObject),
+              let outData = try? JSONSerialization.data(withJSONObject: finalObject) else {
+            return (200, Data("{}".utf8))
+        }
+        log("✅ Node 请求完成 [\(action)] key=\(displayName) (\(String(format: "%.2fs", elapsed))) bytes=\(outData.count)")
+        return (200, outData)
+    }
+
     private static func looksLikePythonURL(_ raw: String) -> Bool {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
@@ -1293,6 +1464,7 @@ public final class TvboxEmbeddedHost: @unchecked Sendable {
         }
         stateLock.unlock()
         TvboxPythonHost.shared.cancel(requestID: rid)
+        TvboxNodeHost.shared.cancel(operationID: rid)
         let cancelJSON = "{\"command\":\"cancel\",\"request\":\(Self.jsonString(rid))}"
         let resources = resourcePath
         TvboxLargeStackRunner.runAsync(name: "tvbox-explicit-cancel") {

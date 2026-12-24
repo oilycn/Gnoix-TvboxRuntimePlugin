@@ -220,6 +220,11 @@ public struct TvboxRuntimeSettingsView: View {
                 value: displayedPythonStatusText,
                 color: displayedPythonAvailable ? .green : .secondary
             )
+            statusRow(
+                title: "Node 引擎",
+                value: displayedNodeStatusText,
+                color: displayedNodeAvailable ? .green : .secondary
+            )
             statusRow(title: "插件版本", value: TvboxEmbeddedHost.serviceVersion)
             statusRow(title: "运行时版本", value: snapshot.runtimeVersion)
             statusRow(
@@ -401,7 +406,7 @@ public struct TvboxRuntimeSettingsView: View {
 
     private var footerSection: some View {
         Section {
-            Text("影核按 GPL-3.0 独立开源，仅绑定本机回环地址 127.0.0.1，不会触发局域网权限弹窗。支持独立 LiveProcess 子进程 HotSpot 21 真 JIT / 宿主内 OpenJDK Zero 双 JVM 引擎（运行 JAR / DEX 源），并内嵌 CPython 3.14 + PythonHost 运行 Python 爬虫源。")
+            Text("影核按 GPL-3.0 独立开源，仅绑定本机回环地址 127.0.0.1，不会触发局域网权限弹窗。支持独立 LiveProcess 子进程 HotSpot 21 真 JIT / 宿主内 OpenJDK Zero 双 JVM 引擎（运行 JAR / DEX 源），，并内嵌 CPython 3.14 + PythonHost 运行 Python 爬虫源、NodeMobile 26 + NodeHost 运行 CatPawOpen 猫源。")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -482,6 +487,19 @@ public struct TvboxRuntimeSettingsView: View {
 
     private var displayedPythonStatusText: String {
         displayedPythonAvailable ? "已就绪（CPython 3.14）" : "未包含"
+    }
+
+    private var displayedNodeAvailable: Bool {
+        if activeMode == .hotspotJIT,
+           let node = remoteHealth?["node"] as? [String: Any],
+           let available = node["available"] as? Bool {
+            return available
+        }
+        return TvboxEmbeddedHost.shared.hasNodeRuntime
+    }
+
+    private var displayedNodeStatusText: String {
+        displayedNodeAvailable ? "已就绪（NodeMobile 26）" : "未包含"
     }
 
     private var displayedConcurrency: Int {

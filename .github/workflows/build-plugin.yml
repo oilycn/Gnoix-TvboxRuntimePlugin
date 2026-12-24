@@ -42,6 +42,11 @@ jobs:
       - name: Fetch ApplePython
         run: ./scripts/fetch_python_runtime.sh --tag "${{ inputs.python_tag }}"
 
+      - name: Fetch NodeMobile
+        run: |
+          ./scripts/fetch_node_mobile.sh
+          ./scripts/package_node_runtime.sh
+
       - name: Build plugin
         run: ./scripts/build_plugin.sh
 

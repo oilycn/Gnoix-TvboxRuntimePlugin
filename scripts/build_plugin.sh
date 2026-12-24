@@ -235,6 +235,37 @@ if [[ -f "$APPLE_RUNTIME_DIR/runtime-version" ]]; then
   cp "$APPLE_RUNTIME_DIR/runtime-version" "$FW_DIR/runtime-version"
 fi
 
+NODE_HOST_SRC="$ROOT_DIR/Runtime/NodeHost"
+NODE_MOBILE_FRAMEWORK="${NODE_MOBILE_FRAMEWORK:-}"
+if [[ -z "$NODE_MOBILE_FRAMEWORK" ]]; then
+  if [[ -f "$ROOT_DIR/Vendor/NodeMobile/NodeMobile.framework/NodeMobile" ]]; then
+    NODE_MOBILE_FRAMEWORK="$ROOT_DIR/Vendor/NodeMobile/NodeMobile.framework"
+  elif [[ -f "$ROOT_DIR/build/NodeMobile/NodeMobile.xcframework/ios-arm64/NodeMobile.framework/NodeMobile" ]]; then
+    NODE_MOBILE_FRAMEWORK="$ROOT_DIR/build/NodeMobile/NodeMobile.xcframework/ios-arm64/NodeMobile.framework"
+  fi
+fi
+if [[ -f "$NODE_HOST_SRC/main.mjs" && -n "$NODE_MOBILE_FRAMEWORK" && -f "$NODE_MOBILE_FRAMEWORK/NodeMobile" ]]; then
+  echo "🟢 打包 Node 运行时（NodeHost + NodeMobile.framework）..."
+  mkdir -p "$FW_DIR/NodeHost" "$FW_DIR/Frameworks"
+  rsync -a --exclude '__pycache__' "$NODE_HOST_SRC/" "$FW_DIR/NodeHost/"
+  rsync -a --exclude Headers --exclude Modules --exclude '_CodeSignature' "$NODE_MOBILE_FRAMEWORK/" "$FW_DIR/Frameworks/NodeMobile.framework/"
+  cp "$ROOT_DIR/Config/Python/PrivacyInfo.xcprivacy" "$FW_DIR/Frameworks/NodeMobile.framework/" 2>/dev/null || true
+  if [[ -f "$ROOT_DIR/Vendor/NodeMobile/LICENSE.node" ]]; then
+    cp "$ROOT_DIR/Vendor/NodeMobile/LICENSE.node" "$FW_DIR/NodeHost/LICENSE.node"
+  elif [[ -f "$ROOT_DIR/build/NodeMobile/LICENSE.node" ]]; then
+    cp "$ROOT_DIR/build/NodeMobile/LICENSE.node" "$FW_DIR/NodeHost/LICENSE.node"
+  fi
+  if [[ -f "$ROOT_DIR/Vendor/NodeMobile/runtime-version" ]]; then
+    cp "$ROOT_DIR/Vendor/NodeMobile/runtime-version" "$FW_DIR/node-runtime-version"
+  elif [[ -f "$ROOT_DIR/build/NodeMobile/VERSION" ]]; then
+    cp "$ROOT_DIR/build/NodeMobile/VERSION" "$FW_DIR/node-runtime-version"
+  else
+    echo "node-mobile-26.13.0-tvbox.2" > "$FW_DIR/node-runtime-version"
+  fi
+else
+  echo "ℹ️  未找到 NodeHost/NodeMobile 资源，本次构建不包含 Node（猫源）引擎"
+fi
+
 APPLE_PYTHON_DIR="${APPLE_PYTHON_DIR:-$ROOT_DIR/Vendor/ApplePython/iphoneos}"
 if [[ -d "$APPLE_PYTHON_DIR/Frameworks" && -d "$APPLE_PYTHON_DIR/python" && -d "$APPLE_PYTHON_DIR/PythonHost" ]]; then
   echo "🐍 打包内嵌 Python 运行时（PythonHost + CPython 3.14 + module frameworks）..."
@@ -448,6 +479,7 @@ PY
     -o "$WORKER_BUILD_DIR/TvboxJITWorker-swift.o" \
     "$ROOT_DIR/Sources/Runtime/TvboxEmbeddedHost.swift" \
     "$ROOT_DIR/Sources/Runtime/TvboxPythonHost.swift" \
+    "$ROOT_DIR/Sources/Runtime/TvboxNodeHost.swift" \
     "$ROOT_DIR/Sources/Server/TvboxLoopbackHTTPServer.swift" \
     "$ROOT_DIR/Sources/Worker/TvboxJITWorkerMain.swift"
 
