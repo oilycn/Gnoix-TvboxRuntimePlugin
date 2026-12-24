@@ -35,7 +35,7 @@ final class TvboxNodeHost: @unchecked Sendable {
 
     private let cacheLock = NSLock()
     private var bundleCache: [String: CachedBundle] = [:]
-    private let bundleCacheTTL: TimeInterval = 300
+    private let bundleCacheTTL: TimeInterval = 600
     private let maxBundleBytes = 32 * 1024 * 1024
     private let session: URLSession
 
@@ -297,33 +297,47 @@ final class TvboxNodeHost: @unchecked Sendable {
         }
         cacheLock.unlock()
 
-        var request = URLRequest(url: bundleURL)
-        request.timeoutInterval = max(5, timeout)
-        request.setValue("okhttp/4.12.0", forHTTPHeaderField: "User-Agent")
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        let semaphore = DispatchSemaphore(value: 0)
         var output: Data?
         var failure: Error?
-        let task = session.dataTask(with: request) { data, response, error in
-            defer { semaphore.signal() }
-            if let error { failure = error; return }
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                failure = NSError(domain: "TvboxNode", code: http.statusCode,
-                                  userInfo: [NSLocalizedDescriptionKey: "下载 CatPawOpen bundle 失败（HTTP \(http.statusCode)）"])
-                return
+        for attempt in 1...3 {
+            var request = URLRequest(url: bundleURL)
+            request.timeoutInterval = max(10, timeout)
+            request.setValue("okhttp/4.12.0", forHTTPHeaderField: "User-Agent")
+            request.setValue("*/*", forHTTPHeaderField: "Accept")
+            let semaphore = DispatchSemaphore(value: 0)
+            var attemptData: Data?
+            var attemptError: Error?
+            let task = session.dataTask(with: request) { data, response, error in
+                defer { semaphore.signal() }
+                if let error { attemptError = error; return }
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    attemptError = NSError(domain: "TvboxNode", code: http.statusCode,
+                                           userInfo: [NSLocalizedDescriptionKey: "下载 CatPawOpen bundle 失败（HTTP \(http.statusCode)）"])
+                    return
+                }
+                guard let data else {
+                    attemptError = NSError(domain: "TvboxNode", code: 21, userInfo: [NSLocalizedDescriptionKey: "下载 CatPawOpen bundle 返回空内容"])
+                    return
+                }
+                attemptData = data
             }
-            guard let data else {
-                failure = NSError(domain: "TvboxNode", code: 21, userInfo: [NSLocalizedDescriptionKey: "下载 CatPawOpen bundle 返回空内容"])
-                return
+            task.resume()
+            let deadline = Date().addingTimeInterval(max(10, timeout) + 5)
+            while semaphore.wait(timeout: .now() + 0.25) == .timedOut {
+                if Date() >= deadline {
+                    task.cancel()
+                    attemptError = NSError(domain: "TvboxNode", code: 22, userInfo: [NSLocalizedDescriptionKey: "下载 CatPawOpen bundle 超时"])
+                    break
+                }
             }
-            output = data
-        }
-        task.resume()
-        let deadline = Date().addingTimeInterval(max(8, timeout) + 5)
-        while semaphore.wait(timeout: .now() + 0.25) == .timedOut {
-            if Date() >= deadline {
-                task.cancel()
-                throw NSError(domain: "TvboxNode", code: 22, userInfo: [NSLocalizedDescriptionKey: "下载 CatPawOpen bundle 超时"])
+            if let attemptError {
+                failure = attemptError
+                TvboxEmbeddedHost.shared.appendDiagnosticLog("⚠️ Node bundle 下载失败（第 \(attempt)/3 次）：\(attemptError.localizedDescription)")
+                if attempt < 3 { Thread.sleep(forTimeInterval: 0.5); continue }
+            } else if let attemptData, !attemptData.isEmpty {
+                output = attemptData
+                failure = nil
+                break
             }
         }
         if let failure { throw failure }

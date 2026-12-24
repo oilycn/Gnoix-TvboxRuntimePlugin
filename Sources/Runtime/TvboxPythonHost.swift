@@ -26,7 +26,7 @@ final class TvboxPythonHost: @unchecked Sendable {
 
     private let cacheLock = NSLock()
     private var scriptCache: [String: CachedScript] = [:]
-    private let scriptCacheTTL: TimeInterval = 300
+    private let scriptCacheTTL: TimeInterval = 600
     private let maxScriptBytes = 16 * 1024 * 1024
     private let session: URLSession
     private let startedLock = NSLock()
@@ -238,43 +238,46 @@ final class TvboxPythonHost: @unchecked Sendable {
     }
 
     private func downloadScript(url: URL, timeout: TimeInterval) throws -> Data {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = max(5, timeout)
-        request.setValue("okhttp/4.12.0", forHTTPHeaderField: "User-Agent")
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        let semaphore = DispatchSemaphore(value: 0)
-        var output: Data?
         var failure: Error?
-        let task = session.dataTask(with: request) { data, response, error in
-            defer { semaphore.signal() }
-            if let error {
-                failure = error
-                return
+        for attempt in 1...3 {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = max(10, timeout)
+            request.setValue("okhttp/4.12.0", forHTTPHeaderField: "User-Agent")
+            request.setValue("*/*", forHTTPHeaderField: "Accept")
+            let semaphore = DispatchSemaphore(value: 0)
+            var attemptData: Data?
+            var attemptError: Error?
+            let task = session.dataTask(with: request) { data, response, error in
+                defer { semaphore.signal() }
+                if let error { attemptError = error; return }
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    attemptError = NSError(domain: "TvboxPython", code: http.statusCode,
+                                           userInfo: [NSLocalizedDescriptionKey: "下载 Python 脚本失败（HTTP \(http.statusCode)）"])
+                    return
+                }
+                guard let data else {
+                    attemptError = NSError(domain: "TvboxPython", code: 4, userInfo: [NSLocalizedDescriptionKey: "下载 Python 脚本返回空内容"])
+                    return
+                }
+                attemptData = data
             }
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                failure = NSError(domain: "TvboxPython", code: http.statusCode,
-                                  userInfo: [NSLocalizedDescriptionKey: "下载 Python 脚本失败（HTTP \(http.statusCode)）"])
-                return
+            task.resume()
+            let deadline = Date().addingTimeInterval(max(10, timeout) + 5)
+            while semaphore.wait(timeout: .now() + 0.25) == .timedOut {
+                if Date() >= deadline {
+                    task.cancel()
+                    attemptError = NSError(domain: "TvboxPython", code: 5, userInfo: [NSLocalizedDescriptionKey: "下载 Python 脚本超时"])
+                    break
+                }
             }
-            guard let data else {
-                failure = NSError(domain: "TvboxPython", code: 4, userInfo: [NSLocalizedDescriptionKey: "下载 Python 脚本返回空内容"])
-                return
+            if let attemptError {
+                failure = attemptError
+                if attempt < 3 { Thread.sleep(forTimeInterval: 0.5); continue }
+            } else if let attemptData {
+                return attemptData
             }
-            output = data
         }
-        task.resume()
-        let deadline = Date().addingTimeInterval(max(8, timeout) + 5)
-        while semaphore.wait(timeout: .now() + 0.25) == .timedOut {
-            if Date() >= deadline {
-                task.cancel()
-                throw NSError(domain: "TvboxPython", code: 5, userInfo: [NSLocalizedDescriptionKey: "下载 Python 脚本超时"])
-            }
-        }
-        if let failure { throw failure }
-        guard let output else {
-            throw NSError(domain: "TvboxPython", code: 6, userInfo: [NSLocalizedDescriptionKey: "下载 Python 脚本失败"])
-        }
-        return output
+        throw failure ?? NSError(domain: "TvboxPython", code: 6, userInfo: [NSLocalizedDescriptionKey: "下载 Python 脚本失败"])
     }
 
     /// 源 profile 标识：与上游一致，由脚本地址、站点 key 与订阅 origin 决定。
